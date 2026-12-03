@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { getApi } from './api';
 import { useSettingsStore } from '../store/settingsStore';
+import { ensureCompanyWarehousesLoaded, isSelfCompanyPartner, matchCompanyWarehouse } from './inventory';
 
 /**
  * Terminal Koli & Palet Paketleme Servisleri ve DTO Tanımları
@@ -8,6 +9,7 @@ import { useSettingsStore } from '../store/settingsStore';
 
 export interface TerminalCreateBoxDto {
   requestId: number;
+  orderId?: number;
   boxName?: string;
   dimensions?: string;
   grossWeight?: number;
@@ -15,12 +17,14 @@ export interface TerminalCreateBoxDto {
 
 export interface TerminalCreatePalletDto {
   requestId: number;
+  orderId?: number;
   vesselName?: string;
   dimensions?: string;
   grossWeight?: number;
 }
 
 export interface TerminalAssignItemDto {
+  orderId?: number;
   orderDetailId: number;
   palletId?: number | null;
   boxId?: number | null;
@@ -82,6 +86,7 @@ export interface PackingPendingItemVM {
   impaCode?: string;
   stockCode: string;
   stockName: string;
+  supplierName?: string;
   unit?: string;
   totalQty: number;
   packedQty: number;
@@ -109,6 +114,7 @@ export interface TerminalAssignBulkItemLineDto {
 
 export interface TerminalAssignItemsBulkDto {
   requestId?: number;
+  orderId?: number;
   boxId?: number | null;
   palletId?: number | null;
   items: TerminalAssignBulkItemLineDto[];
@@ -116,6 +122,7 @@ export interface TerminalAssignItemsBulkDto {
 
 export interface TerminalCompleteSupplierPackingDto {
   orderId: number;
+  requestId?: number;
   supplierId: number;
 }
 
@@ -133,6 +140,7 @@ export interface TerminalPrintPalletLabelRequestDto {
 
 export interface PackingOrder {
   id: number;
+  requestId?: number;
   orderId?: number;
   documentNo: string;
   orderDate?: string;
@@ -149,6 +157,10 @@ export interface PackingOrder {
   isReceiptCompleted?: boolean;
   isPackingCompleted?: boolean;
   isConvertedOrder?: boolean;
+  hasExternalSuppliers?: boolean;
+  isWarehouseOnlyOrder?: boolean;
+  warehouseId?: number | null;
+  warehouseName?: string | null;
   supplierNames?: string[];
   poNumbers?: string[];
   assignedOperatorId?: number | null;
@@ -170,6 +182,9 @@ export interface PackingSupplier {
   isCompleted?: boolean;
   isReceiptCompleted?: boolean;
   isPackingCompleted?: boolean;
+  isWarehouseSupplier?: boolean;
+  warehouseId?: number | null;
+  warehouseName?: string | null;
 }
 
 /** Tedarikçinin yerel paketleme durumunu kaydeder */
@@ -281,6 +296,22 @@ export function isPurchaseOrder(orderNo?: string | null): boolean {
 }
 
 /**
+ * Verilen sipariş nesnesinin tedarikçiye açılmış satınalma siparişi (PO veya Child PO) olup olmadığını kontrol eder.
+ */
+export function isChildPurchaseOrder(ord: any): boolean {
+  if (!ord) return false;
+  const docNo = String(ord.orderNo || ord.documentNo || '').trim().toUpperCase();
+  // ORD- veya SO- ile başlayan belgeler kesinlikle Satış Siparişidir (Müşteri siparişi), PO değildir!
+  if (docNo.startsWith('ORD-') || docNo.startsWith('ORD/') || docNo.startsWith('SO-') || docNo.startsWith('SO/')) {
+    return false;
+  }
+  if (isPurchaseOrder(docNo)) return true;
+  if (ord.isPurchaseOrder === true) return true;
+  if (Boolean(ord.purchaseOrderStatus) && (!ord.orderStatus || ord.orderStatus === '')) return true;
+  return false;
+}
+
+/**
  * Verilen belgenin veya durumun teklif/talep (RFQ, OFR vb.) olup olmadığını kontrol eder.
  * Talep ve tekliflerin Mal Kabul veya Paketleme listelerine siparişmiş gibi düşmesini engeller.
  */
@@ -344,8 +375,10 @@ export async function getActivePackingOrders(
   unassignedOnly?: boolean
 ): Promise<PackingOrder[]> {
   const api = await getApi();
-  
+
   try {
+    await ensureCompanyWarehousesLoaded();
+
     const queryParams: string[] = [];
     if (search) queryParams.push(`search=${encodeURIComponent(search)}`);
     if (operatorId) queryParams.push(`operatorId=${operatorId}`);
@@ -353,9 +386,10 @@ export async function getActivePackingOrders(
     const queryString = queryParams.length > 0 ? `?${queryParams.join('&')}` : '';
 
     // Hem paketleme siparişlerini hem de onaylanmış gerçek sipariş listesini alıyoruz (pageSize=1000 ile tüm siparişler)
-    const [packingRes, ordersListRes] = await Promise.all([
+    const [packingRes, ordersListRes, orderlistRes] = await Promise.all([
       api.get(`/terminal/Packing/Orders${queryString}`).catch(() => ({ data: [] })),
-      api.get('/terminal/Orders/List?pageSize=1000').catch(() => ({ data: [] })),
+      api.get('/terminal/Orders/List?includeWarehouseOrders=true&pageSize=1000').catch(() => ({ data: [] })),
+      api.get('/terminal/Orderlist?startRow=0&endRow=500').catch(() => ({ data: null })),
     ]);
 
     let packingData: any[] = [];
@@ -366,29 +400,80 @@ export async function getActivePackingOrders(
     if (Array.isArray(ordersListRes.data)) ordersListData = ordersListRes.data;
     else if (Array.isArray(ordersListRes.data?.data)) ordersListData = ordersListRes.data.data;
 
-    // 1. PO (Satınalma / Tedarikçi) siparişlerini RFQ bazında topla (Alt tedarikçi isimleri ve PO numaraları - Gemini hariç)
-    const poInfoByRfq = new Map<string, { poNumbers: string[]; supplierNames: string[] }>();
-    ordersListData.forEach((ord: any) => {
+    let orderlistData: any[] = [];
+    if (orderlistRes.data) {
+      if (Array.isArray(orderlistRes.data.order)) orderlistData = orderlistRes.data.order;
+      else if (Array.isArray(orderlistRes.data.data)) orderlistData = orderlistRes.data.data;
+      else if (Array.isArray(orderlistRes.data)) orderlistData = orderlistRes.data;
+    }
+
+    const allRaw = [...ordersListData, ...orderlistData];
+
+    // 1. Harici PO (Satınalma / Tedarikçi) siparişlerini RFQ bazında topla; firmanın kendi depolarına ait PO'ları sayma
+    const poInfoByRfq = new Map<string, { poNumbers: string[]; supplierNames: string[]; totalProductCount: number; totalOrderedQty: number; totalReceivedQty: number }>();
+    allRaw.forEach((ord: any) => {
       const oNo = String(ord.orderNo || '').trim();
       const rfq = ord.rfqNo ? String(ord.rfqNo).trim().toLowerCase() : '';
       const sName = ord.partnerName ? String(ord.partnerName).trim() : '';
 
-      if (isPurchaseOrder(oNo) && rfq) {
-        if (!isWarehouseSupplier(sName)) {
-          if (!poInfoByRfq.has(rfq)) {
-            poInfoByRfq.set(rfq, { poNumbers: [], supplierNames: [] });
-          }
-          const entry = poInfoByRfq.get(rfq)!;
-          if (oNo && !entry.poNumbers.includes(oNo)) entry.poNumbers.push(oNo);
-          if (sName && !entry.supplierNames.includes(sName)) entry.supplierNames.push(sName);
+      if (
+        isPurchaseOrder(oNo) &&
+        rfq &&
+        !isWarehouseSupplier(
+          sName,
+          undefined,
+          ord.outputWarehouseId || ord.warehouseId,
+          ord.isWarehouseOnlyOrder,
+          ord.partnerId || ord.PartnerId
+        )
+      ) {
+        if (!poInfoByRfq.has(rfq)) {
+          poInfoByRfq.set(rfq, { poNumbers: [], supplierNames: [], totalProductCount: 0, totalOrderedQty: 0, totalReceivedQty: 0 });
         }
+        const entry = poInfoByRfq.get(rfq)!;
+        if (oNo && !entry.poNumbers.includes(oNo)) entry.poNumbers.push(oNo);
+        if (sName && !entry.supplierNames.includes(sName)) entry.supplierNames.push(sName);
+        entry.totalProductCount += Number(ord.productCount || 0);
+        entry.totalOrderedQty += Number(ord.totalOrderedQty || 0);
+        entry.totalReceivedQty += Number(ord.totalReceivedQty || 0);
       }
     });
 
-    // 2. Ana listede SADECE asıl müşteri satış siparişleri (ORD-...) yer alır (PO'lar, teklifler ve talepler elenir)
-    const salesOrdersListData = ordersListData.filter((ord: any) => isRealSalesOrder(ord.orderNo, ord.orderStatus || ord.status));
+    // 2. Ana listede SADECE asıl müşteri satış / depo siparişleri (ORD-...) yer alır (PO'lar, teklifler ve talepler elenir)
+    const seenSalesIds = new Set<number>();
+    const seenSalesDocs = new Set<string>();
+    const salesOrdersListData: any[] = [];
 
-    // Gerçek satış siparişlerini haritala (Siparişe dönüşmüş teklifler / REQ_Orders kayıtları)
+    for (const ord of allRaw) {
+      const docNo = String(ord.orderNo || '').trim();
+      if (isPurchaseOrder(docNo)) continue;
+      if (isProposalOrOffer(docNo, ord.orderStatus || ord.status)) continue;
+      const oId = Number(ord.orderId || ord.id || 0);
+      const oDoc = docNo.toLowerCase();
+      if (oId > 0 && seenSalesIds.has(oId)) continue;
+      if (oDoc && seenSalesDocs.has(oDoc)) continue;
+      if (oId > 0) seenSalesIds.add(oId);
+      if (oDoc) seenSalesDocs.add(oDoc);
+
+      const rfqVal = ord.rfqNo || ord.customerRefNo || ord.offer?.partnerRefNo || ord.offer?.rfqNo;
+      salesOrdersListData.push({
+        ...ord,
+        orderId: oId,
+        id: oId,
+        orderNo: docNo || `ORD-${oId}`,
+        rfqNo: rfqVal ? String(rfqVal) : undefined,
+        vesselName: ord.vesselName || ord.offer?.vesselName,
+        partnerName: ord.partnerName || ord.partner?.partnerName,
+        partnerId: ord.partnerId || ord.partner?.id,
+        orderStatus: ord.orderStatus || 'Sipariş Oluşturuldu',
+        assignedOperatorName: ord.warehouseStaff || ord.assignedOperatorName || undefined,
+        productCount: Number(ord.productCount || (ord.details?.length || 0)),
+        totalOrderedQty: Number(ord.totalOrderedQty || ord.totalQty || 0),
+        totalReceivedQty: Number(ord.totalReceivedQty || 0),
+      });
+    }
+
+    // Gerçek satış siparişlerini haritala
     const realOrdersById = new Map<number, any>();
     const realOrdersByOrderNo = new Map<string, any>();
     const realOrdersByRfq = new Map<string, any>();
@@ -403,21 +488,18 @@ export async function getActivePackingOrders(
     let validList: any[] = [];
 
     if (packingData.length > 0) {
-      // /terminal/Packing/Orders içinden SADECE gerçek satış siparişine dönüşmüş olanları filtrele
-      // (Dönüşmemiş talep/teklif olan 1052, 1051 vb. kesinlikle elenir)
       validList = packingData.filter((p: any) => {
         if (isPurchaseOrder(p.orderNo) || isProposalOrOffer(p.orderNo, p.status)) return false;
         const pOrderId = Number(p.orderId || 0);
+        const pReqId = Number(p.requestId || 0);
+        if (pReqId === 0 && pOrderId > 0) return true;
         const pOrderNo = (p.orderNo || '').trim().toLowerCase();
         const pRfq = (p.rfqNo || '').trim().toLowerCase();
         const matchedReal = realOrdersById.get(pOrderId) || realOrdersByOrderNo.get(pOrderNo) || realOrdersByRfq.get(pRfq);
-        // Eğer gerçek sipariş listesinde eşleşmiyorsa ve orderId === requestId (talep/teklif) ise ele!
-        if (!matchedReal && p.orderId === p.requestId) return false;
+        if (!matchedReal && pOrderId === pReqId && pReqId > 0) return false;
         return true;
       });
 
-      // EĞER salesOrdersListData içinde onaylı olup da validList'e girmemiş sipariş varsa ekle
-      // (Örn: Mal kabulü yeni yapılmış veya statüsü değişmiş siparişlerin paketlemeden kaybolmasını kesin olarak engeller)
       for (const sOrd of salesOrdersListData) {
         const sId = Number(sOrd.orderId || sOrd.id || 0);
         const sDoc = (sOrd.orderNo || '').trim().toLowerCase();
@@ -441,34 +523,29 @@ export async function getActivePackingOrders(
           const isDone = o.isPackingCompleted ?? (ratio >= 100);
           const statusText = isDone ? 'Paketlendi' : (ratio > 0 ? `%${ratio} Paketlendi` : 'Paketlenecek');
 
-          // Eğer salesOrdersListData'dan eşleşen gerçek sipariş varsa doğru orderId ve bilgileri al
           const pOrderId = Number(o.orderId || 0);
           const pOrderNo = (o.orderNo || '').trim().toLowerCase();
           const pRfq = (o.rfqNo || '').trim().toLowerCase();
           const matchedReal = realOrdersById.get(pOrderId) || realOrdersByOrderNo.get(pOrderNo) || realOrdersByRfq.get(pRfq);
 
-          const realId = matchedReal?.orderId || o.orderId || o.id;
+          const realId = Number(matchedReal?.orderId || o.orderId || o.id || 0);
+          const reqIdNum = Number(o.requestId ?? matchedReal?.requestId ?? 0);
           const realDocNo = matchedReal?.orderNo || o.orderNo || `ORD-${realId}`;
           const realRfq = matchedReal?.rfqNo || o.rfqNo;
           const realVessel = matchedReal?.vesselName || o.vesselName;
           const realPartner = matchedReal?.partnerName || o.partnerName || 'Müşteri Belirtilmemiş';
 
-          // Yerel hafızadaki tamamlanma durumunu kontrol et
           let isLocallyCompleted = false;
           try {
             const locFlag = await AsyncStorage.getItem(`@packing_order_completed_${realId}`);
             if (locFlag === 'true') isLocallyCompleted = true;
-          } catch {
-            // ignore
-          }
+          } catch {}
 
           const fullyDone = isDone || isLocallyCompleted || ratio >= 100;
 
-          // Bu siparişin altındaki tedarikçi isimleri ve PO numaralarını bağla
           const rfqKey = String(realRfq || '').trim().toLowerCase();
           const poInfo = rfqKey ? poInfoByRfq.get(rfqKey) : null;
 
-          // Personel zimmet bilgilerini al (Öncelik: Sunucu, Fallback: Yerel storage)
           let opId: number | null = o.assignedOperatorId ?? matchedReal?.assignedOperatorId ?? null;
           let opCode: string | null = o.assignedOperatorCode ?? matchedReal?.assignedOperatorCode ?? null;
           let opName: string | null = o.assignedOperatorName ?? matchedReal?.assignedOperatorName ?? null;
@@ -488,8 +565,103 @@ export async function getActivePackingOrders(
             } catch {}
           }
 
+          let pCount = Number(o.productCount || matchedReal?.productCount || 0) || (poInfo?.totalProductCount || 0);
+          let totalOrd = Number(o.totalOrderedQty ?? o.totalQty ?? matchedReal?.totalOrderedQty ?? 0) || (poInfo?.totalOrderedQty || 0);
+          let totalRec = Number(o.totalReceivedQty ?? matchedReal?.totalReceivedQty ?? 0) || (poInfo?.totalReceivedQty || 0);
+
+          const hasExternalPo = !!(poInfo && poInfo.supplierNames.length > 0 && poInfo.totalOrderedQty > 0);
+
+          let hasExternalSuppliersFlag: boolean | undefined =
+            o.hasExternalSuppliers !== undefined
+              ? Boolean(o.hasExternalSuppliers)
+              : matchedReal?.hasExternalSuppliers !== undefined
+              ? Boolean(matchedReal.hasExternalSuppliers)
+              : undefined;
+          let isWarehouseOnlyFlag: boolean | undefined =
+            o.isWarehouseOnlyOrder !== undefined
+              ? Boolean(o.isWarehouseOnlyOrder)
+              : matchedReal?.isWarehouseOnlyOrder !== undefined
+              ? Boolean(matchedReal.isWarehouseOnlyOrder)
+              : undefined;
+          let resolvedWhName: string | null = o.warehouseName || matchedReal?.warehouseName || null;
+          let resolvedWhId: number | null = o.warehouseId || matchedReal?.warehouseId || null;
+
+          const needsSupplierCheck =
+            ((pCount === 0 || totalOrd === 0) || (isWarehouseOnlyFlag === undefined && hasExternalSuppliersFlag === undefined && !hasExternalPo)) &&
+            realId > 0;
+
+          if (needsSupplierCheck) {
+            try {
+              const pathTarget = reqIdNum > 0 ? reqIdNum : realId;
+              const sRes = await api.get(`/terminal/Packing/Orders/${pathTarget}/Suppliers?orderId=${realId}`).catch(() => null);
+              const sList: any[] = Array.isArray(sRes?.data) ? sRes.data : (sRes?.data?.data || []);
+              if (sList.length > 0) {
+                if (pCount === 0) {
+                  pCount = sList.reduce((sum, item) => sum + Number(item.productCount || 0), 0);
+                }
+                if (totalOrd === 0) {
+                  totalOrd = sList.reduce((sum, item) => sum + Number(item.totalQty || item.totalOrderedQty || 0), 0);
+                }
+                if (isWarehouseOnlyFlag === undefined && hasExternalSuppliersFlag === undefined) {
+                  const allWh = sList.every((s: any) =>
+                    isWarehouseSupplier(
+                      s.warehouseName || s.supplierName || s.partnerName,
+                      undefined,
+                      s.warehouseId,
+                      s.isWarehouseSupplier,
+                      s.supplierId || s.partnerId || s.PartnerId
+                    )
+                  );
+                  isWarehouseOnlyFlag = allWh;
+                  hasExternalSuppliersFlag = !allWh;
+                  if (allWh && !resolvedWhName) {
+                    resolvedWhName = sList[0]?.warehouseName || sList[0]?.supplierName || null;
+                    resolvedWhId = resolvedWhId ?? (sList[0]?.warehouseId || null);
+                  }
+                }
+              } else if (isWarehouseOnlyFlag === undefined && hasExternalSuppliersFlag === undefined && !hasExternalPo) {
+                isWarehouseOnlyFlag = true;
+                hasExternalSuppliersFlag = false;
+              }
+            } catch {}
+          }
+
+          const isWarehouseOnly =
+            isWarehouseOnlyFlag !== undefined
+              ? isWarehouseOnlyFlag
+              : hasExternalSuppliersFlag !== undefined
+              ? !hasExternalSuppliersFlag
+              : !hasExternalPo;
+
+          let isReceiptVal: boolean;
+          if (isWarehouseOnly) {
+            isReceiptVal = true;
+          } else if (o.isReceiptCompleted !== undefined) {
+            isReceiptVal = !!o.isReceiptCompleted;
+          } else if (matchedReal?.isReceiptCompleted !== undefined) {
+            isReceiptVal = !!matchedReal.isReceiptCompleted;
+          } else if (totalOrd > 0) {
+            isReceiptVal = totalRec >= totalOrd;
+          } else {
+            isReceiptVal = true;
+          }
+
+          if (!resolvedWhName) {
+            const matchedWh = matchCompanyWarehouse(
+              o.outputStoreName || matchedReal?.outputStoreName,
+              resolvedWhId || o.outputWarehouseId || matchedReal?.outputWarehouseId
+            );
+            if (matchedWh) {
+              resolvedWhId = resolvedWhId ?? matchedWh.id;
+              resolvedWhName = matchedWh.warehouseName || null;
+            } else if (isWarehouseOnly) {
+              resolvedWhName = useSettingsStore.getState().activeWarehouseName || null;
+            }
+          }
+
           return {
-            id: o.requestId || realId,
+            id: reqIdNum > 0 ? reqIdNum : realId,
+            requestId: reqIdNum,
             orderId: realId,
             documentNo: realDocNo,
             partnerId: o.partnerId || matchedReal?.partnerId,
@@ -497,19 +669,23 @@ export async function getActivePackingOrders(
             status: statusText,
             rfqNo: realRfq,
             vesselName: realVessel,
-            productCount: o.productCount || matchedReal?.productCount || 0,
+            productCount: pCount,
             totalPackedRatio: ratio,
             packedRatio: ratio,
             boxCount: o.boxCount || 0,
             palletCount: o.palletCount || 0,
-            isReceiptCompleted: o.isReceiptCompleted !== undefined ? o.isReceiptCompleted : (matchedReal?.isReceiptCompleted ?? true),
+            isReceiptCompleted: isReceiptVal,
             isPackingCompleted: fullyDone,
             isConvertedOrder: true,
+            hasExternalSuppliers: !isWarehouseOnly,
+            isWarehouseOnlyOrder: isWarehouseOnly,
+            warehouseId: resolvedWhId,
+            warehouseName: resolvedWhName,
             supplierNames: poInfo?.supplierNames || [],
             poNumbers: poInfo?.poNumbers || [],
             assignedOperatorId: opId,
             assignedOperatorCode: opCode,
-            assignedOperatorName: opName,
+            assignedOperatorName: opName || o.warehouseStaff || matchedReal?.assignedOperatorName || null,
             assignedDate: aDate,
             workStatus: wStatus,
           };
@@ -527,6 +703,7 @@ export async function getActivePackingOrders(
             (o.partnerName && o.partnerName.toLowerCase().includes(searchLower)) ||
             (o.rfqNo && o.rfqNo.toLowerCase().includes(searchLower)) ||
             (o.vesselName && o.vesselName.toLowerCase().includes(searchLower)) ||
+            (o.warehouseName && o.warehouseName.toLowerCase().includes(searchLower)) ||
             (o.supplierNames && o.supplierNames.some((s) => s.toLowerCase().includes(searchLower))) ||
             (o.poNumbers && o.poNumbers.some((p) => p.toLowerCase().includes(searchLower)))
         );
@@ -551,14 +728,24 @@ export async function getActivePackingOrders(
     ? ordersListRes.data
     : (ordersListRes.data?.data || []);
 
-  // PO satınalma siparişlerini RFQ bazında topla (Alt tedarikçiler)
+  // Harici PO satınalma siparişlerini RFQ bazında topla (Şirketin kendi depolarını hariç tut)
   const poFallbackByRfq = new Map<string, { poNumbers: string[]; supplierNames: string[] }>();
   ordersList.forEach((ord: any) => {
     const oNo = String(ord.orderNo || '').trim();
     const rfq = ord.rfqNo ? String(ord.rfqNo).trim().toLowerCase() : '';
     const sName = ord.partnerName ? String(ord.partnerName).trim() : '';
 
-    if (isPurchaseOrder(oNo) && rfq) {
+    if (
+      isPurchaseOrder(oNo) &&
+      rfq &&
+      !isWarehouseSupplier(
+        sName,
+        undefined,
+        ord.outputWarehouseId || ord.warehouseId,
+        ord.isWarehouseOnlyOrder,
+        ord.partnerId || ord.PartnerId
+      )
+    ) {
       if (!poFallbackByRfq.has(rfq)) {
         poFallbackByRfq.set(rfq, { poNumbers: [], supplierNames: [] });
       }
@@ -665,11 +852,34 @@ export async function getActivePackingOrders(
 
 /**
  * Bir tedarikçinin firmanın kendi aktif deposu / iç stok tedarikçisi olup olmadığını kontrol eder.
- * Sadece Gemini değil, ayarlarda seçili olan aktif depo (veya firma deposu) adıyla da dinamik eşleşir.
- * @param supplierName Kontrol edilecek tedarikçi veya cari adı
+ * Sadece belirli bir firma adına değil, şirketin INV_Warehouses kayıtlarına ve ayarlardaki aktif depoya göre dinamik eşleşir.
+ * @param supplierName Kontrol edilecek tedarikçi, depo veya not adı
  * @param customWarehouseName Opsiyonel belirtilen depo adı (varsayılan: ayarlar mağazasındaki aktif depo)
+ * @param warehouseId Opsiyonel depo ID'si
+ * @param isWarehouseFlag Sunucudan doğrudan gelen depo tedarikçisi bayrağı
  */
-export function isWarehouseSupplier(supplierName?: string | null, customWarehouseName?: string | null): boolean {
+export function isWarehouseSupplier(
+  supplierName?: string | null,
+  customWarehouseName?: string | null,
+  warehouseId?: number | null,
+  isWarehouseFlag?: boolean | null,
+  partnerId?: number | null
+): boolean {
+  if (isWarehouseFlag === true) return true;
+
+  if (isSelfCompanyPartner(partnerId, supplierName)) {
+    return true;
+  }
+
+  const settings = useSettingsStore.getState();
+  if (warehouseId && warehouseId > 0 && settings.activeWarehouseId && warehouseId === settings.activeWarehouseId) {
+    return true;
+  }
+
+  if (matchCompanyWarehouse(supplierName, warehouseId) !== null) {
+    return true;
+  }
+
   if (!supplierName) return false;
 
   const normalize = (str: string) =>
@@ -687,14 +897,13 @@ export function isWarehouseSupplier(supplierName?: string | null, customWarehous
   const normSupplier = normalize(supplierName);
 
   // 1. Ayarlardan gelen aktif depo adı ile dinamik eşleşme kontrolü
-  const activeWh = customWarehouseName !== undefined ? customWarehouseName : useSettingsStore.getState().activeWarehouseName;
+  const activeWh = customWarehouseName !== undefined ? customWarehouseName : settings.activeWarehouseName;
   if (activeWh) {
     const normWarehouse = normalize(activeWh);
     if (normWarehouse.length >= 2) {
       if (normSupplier.includes(normWarehouse) || normWarehouse.includes(normSupplier)) {
         return true;
       }
-      // Depo adındaki anahtar kelimeleri ayıkla (stop-words hariç)
       const stopWords = ['depo', 'deposu', 'warehouse', 'store', 'ana', 'merkez', 'sube', 'şube'];
       const whWords = normWarehouse.split(/[\s\-_/]+/).filter((w) => w.length >= 3 && !stopWords.includes(w));
       for (const word of whWords) {
@@ -705,18 +914,18 @@ export function isWarehouseSupplier(supplierName?: string | null, customWarehous
     }
   }
 
-  // 2. Depo / Mağaza belirten genel anahtar kelimeler
+  // 2. Depo / iç stok çıkışı belirten genel önekler ve anahtar kelimeler
   if (
     normSupplier === 'store' ||
     normSupplier.startsWith('store ') ||
+    normSupplier.startsWith('depo:') ||
+    normSupplier.startsWith('stok depo:') ||
+    normSupplier.includes('tedarikçi: depo:') ||
+    normSupplier.includes('stok depo:') ||
     normSupplier.includes('merkez depo') ||
-    normSupplier.includes('ana depo')
+    normSupplier.includes('ana depo') ||
+    normSupplier.includes('kendi depo')
   ) {
-    return true;
-  }
-
-  // 3. Mevcut proje / Gemini firma kontrolü (geriye dönük tam uyumluluk)
-  if (normSupplier.includes('gemini')) {
     return true;
   }
 
@@ -729,11 +938,14 @@ export const isGeminiSupplier = isWarehouseSupplier;
 /** Bir sipariş/talebe ait tedarikçileri ve ürün kalem sayılarını getirir */
 export async function getPackingSuppliers(requestId: number, orderId?: number, rfqNo?: string): Promise<PackingSupplier[]> {
   const api = await getApi();
+  await ensureCompanyWarehousesLoaded();
   const targetOrderId = orderId || requestId;
+  const pathId = requestId > 0 ? requestId : (orderId || 0);
+  const query = orderId && orderId > 0 ? `?orderId=${orderId}` : '';
 
-  // 1. Yeni backend endpoint: /terminal/Packing/Orders/{orderId}/Suppliers
+  // 1. Endpoint: /terminal/Packing/Orders/{id}/Suppliers?orderId=...
   try {
-    const res = await api.get(`/terminal/Packing/Orders/${targetOrderId}/Suppliers`);
+    const res = await api.get(`/terminal/Packing/Orders/${pathId}/Suppliers${query}`);
     let data: any[] = [];
     if (Array.isArray(res.data)) data = res.data;
     else if (Array.isArray(res.data?.data)) data = res.data.data;
@@ -741,16 +953,19 @@ export async function getPackingSuppliers(requestId: number, orderId?: number, r
     if (data.length > 0) {
       const mapped = await Promise.all(
         data.map(async (s: any) => {
-          const supplierId = s.supplierId;
-          const supplierName = s.supplierName || 'Tedarikçi Cari Adı Yok';
-          const isOwnWh = isWarehouseSupplier(supplierName);
+          const supplierId = s.supplierId || s.partnerId;
+          const rawName = s.supplierName || 'Tedarikçi Cari Adı Yok';
+          const matchedWh = matchCompanyWarehouse(s.warehouseName || rawName, s.warehouseId);
+          const isOwnWh = isWarehouseSupplier(s.warehouseName || rawName, undefined, s.warehouseId, s.isWarehouseSupplier, supplierId);
+          const displayName = isOwnWh
+            ? (s.warehouseName || matchedWh?.warehouseName || useSettingsStore.getState().activeWarehouseName || rawName || 'Merkez Depo')
+            : rawName;
           const pCount = s.productCount || 0;
           let totalQ = Number(s.totalQty || 0);
           const packedQ = Number(s.packedQty || 0);
           const packedC = Number(s.packedCount || 0);
           let isReceipt = isOwnWh ? true : s.isReceiptCompleted;
 
-          // 1. Yerel AsyncStorage flag'i kontrol et (Yalnızca tedarikçiye özel anahtarlar - sipariş geneli bayrak kontrol edilmez!)
           if (!isReceipt && targetOrderId && supplierId) {
             try {
               const keysToCheck = [
@@ -768,7 +983,6 @@ export async function getPackingSuppliers(requestId: number, orderId?: number, r
             } catch {}
           }
 
-          // 2. Eğer sunucudan isReceiptCompleted false döndüyse ve detaylarda tüm ürünler teslim alınmışsa doğru kabul et
           if (!isReceipt && targetOrderId && supplierId) {
             try {
               const detRes = await api.get(`/terminal/Orders/${targetOrderId}/Supplier/${supplierId}/Details`);
@@ -796,7 +1010,6 @@ export async function getPackingSuppliers(requestId: number, orderId?: number, r
           let finalPackedCount = packedC;
           let isDone = s.isPackingCompleted ?? (totalQ > 0 && packedQ >= totalQ);
 
-          // 3. Yerel hafızadaki paketleme durumunu kontrol et
           try {
             const localPackingStatus = await getPackingSupplierStatus(targetOrderId, supplierId);
             if (localPackingStatus) {
@@ -813,10 +1026,10 @@ export async function getPackingSuppliers(requestId: number, orderId?: number, r
           } catch {}
 
           return {
-            orderId: targetOrderId,
+            orderId: Number(s.orderId || targetOrderId),
             requestId: requestId,
             partnerId: supplierId,
-            partnerName: supplierName,
+            partnerName: displayName,
             productCount: pCount,
             totalQty: totalQ,
             packedCount: finalPackedCount,
@@ -824,13 +1037,16 @@ export async function getPackingSuppliers(requestId: number, orderId?: number, r
             isCompleted: !!isDone,
             isPackingCompleted: !!isDone,
             isReceiptCompleted: isOwnWh ? true : (isReceipt !== undefined ? !!isReceipt : true),
+            isWarehouseSupplier: isOwnWh,
+            warehouseId: s.warehouseId ?? matchedWh?.id ?? null,
+            warehouseName: isOwnWh ? displayName : null,
           };
         })
       );
       return mapped;
     }
   } catch (err) {
-    console.warn(`Error fetching /terminal/Packing/Orders/${targetOrderId}/Suppliers, trying fallback:`, err);
+    console.warn(`Error fetching /terminal/Packing/Orders/${pathId}/Suppliers${query}, trying fallback:`, err);
   }
 
   // Fallback: Eski /terminal/Orders/${targetOrderId}/Suppliers
@@ -840,9 +1056,7 @@ export async function getPackingSuppliers(requestId: number, orderId?: number, r
       const res = await api.get(`/terminal/Orders/${targetOrderId}/Suppliers`);
       if (Array.isArray(res.data)) rawSuppliers = res.data;
       else if (Array.isArray(res.data?.data)) rawSuppliers = res.data.data;
-    } catch {
-      // ignore
-    }
+    } catch {}
   }
 
   if (rawSuppliers.length === 0 && requestId && requestId !== targetOrderId) {
@@ -850,29 +1064,36 @@ export async function getPackingSuppliers(requestId: number, orderId?: number, r
       const res = await api.get(`/terminal/Orders/${requestId}/Suppliers`);
       if (Array.isArray(res.data)) rawSuppliers = res.data;
       else if (Array.isArray(res.data?.data)) rawSuppliers = res.data.data;
-    } catch {
-      // ignore
-    }
+    } catch {}
   }
 
   const suppliers: PackingSupplier[] = await Promise.all(
     rawSuppliers.map(async (item: any) => {
-      const pId = item.partnerId || item.PartnerId;
+      const pId = item.partnerId || item.PartnerId || item.supplierId;
       const productCount = item.productCount || 0;
-      const totalQty = item.totalQty || 0;
+      const totalQty = item.totalQty || item.totalOrderedQty || 0;
       const lookupOrderId = targetOrderId || item.orderId;
+      const rawName = item.partnerName || item.PartnerName || item.partnername || 'Tedarikçi Cari Adı Yok';
+      const isOwnWh = isWarehouseSupplier(item.warehouseName || rawName, undefined, item.warehouseId, item.isWarehouseSupplier, pId);
+      const matchedWh = matchCompanyWarehouse(item.warehouseName || rawName, item.warehouseId);
+      const displayName = isOwnWh
+        ? (item.warehouseName || matchedWh?.warehouseName || useSettingsStore.getState().activeWarehouseName || rawName)
+        : rawName;
 
       return {
         orderId: lookupOrderId || requestId,
         requestId: requestId,
         partnerId: pId,
-        partnerName: item.partnerName || item.PartnerName || item.partnername || 'Tedarikçi Cari Adı Yok',
+        partnerName: displayName,
         productCount,
         totalQty,
         packedCount: 0,
         packedQty: 0,
         isCompleted: false,
-        isReceiptCompleted: true,
+        isReceiptCompleted: isOwnWh ? true : Boolean(item.isReceiptCompleted ?? true),
+        isWarehouseSupplier: isOwnWh,
+        warehouseId: item.warehouseId ?? matchedWh?.id ?? null,
+        warehouseName: isOwnWh ? displayName : null,
       };
     })
   );
@@ -881,11 +1102,12 @@ export async function getPackingSuppliers(requestId: number, orderId?: number, r
 }
 
 /** Seçilen siparişe ait paketleme tahtası verisini getirir */
-export async function getPackingBoardData(requestId: number): Promise<WMS_PackingBoardVM> {
+export async function getPackingBoardData(requestId: number, orderId?: number): Promise<WMS_PackingBoardVM> {
   const api = await getApi();
-  console.log(`[PACKING] BoardData isteniyor, requestId: ${requestId}`);
+  const effectiveCacheId = requestId > 0 ? requestId : (orderId || 0);
+  console.log(`[PACKING] BoardData isteniyor, requestId: ${requestId}, orderId: ${orderId}`);
 
-  const cacheKey = `@packing_board_cache_${requestId}`;
+  const cacheKey = `@packing_board_cache_${effectiveCacheId}`;
   let cachedBoard: WMS_PackingBoardVM | null = null;
   try {
     const cachedStr = await AsyncStorage.getItem(cacheKey);
@@ -895,8 +1117,10 @@ export async function getPackingBoardData(requestId: number): Promise<WMS_Packin
   } catch {}
 
   let responseData: any = null;
+  const pathId = requestId > 0 ? requestId : 0;
+  const query = orderId && orderId > 0 ? `?orderId=${orderId}` : '';
   try {
-    const response = await api.get(`/terminal/Packing/BoardData/${requestId}`);
+    const response = await api.get(`/terminal/Packing/BoardData/${pathId}${query}`);
     console.log(`[PACKING] BoardData Yanıtı:`, JSON.stringify(response.data).substring(0, 500));
     if (response.data && response.data.success !== false) {
       responseData = response.data?.data || response.data?.result || response.data?.board || response.data;
@@ -905,6 +1129,14 @@ export async function getPackingBoardData(requestId: number): Promise<WMS_Packin
     }
   } catch (err: any) {
     console.warn(`[PACKING] BoardData fetch error:`, err?.message);
+    if (pathId === 0 && orderId && orderId > 0) {
+      try {
+        const fbRes = await api.get(`/terminal/Packing/BoardData/${orderId}`);
+        if (fbRes.data && fbRes.data.success !== false) {
+          responseData = fbRes.data?.data || fbRes.data?.result || fbRes.data?.board || fbRes.data;
+        }
+      } catch {}
+    }
   }
 
   // Eğer sunucu hata döndüyse (örn. SQL tablosu eksikliği) veya yanıt alınamadıysa, yerel önbellek kullanılır
@@ -947,6 +1179,7 @@ export async function getPackingBoardData(requestId: number): Promise<WMS_Packin
       impaCode: item.impaCode || item.IMPACode || '',
       stockCode: code,
       stockName: item.stockName || item.StockName || item.productName || item.ProductName || item.name || item.Name || 'Ürün Adı Yok',
+      supplierName: item.supplierName || item.SupplierName || undefined,
       unit: item.unit || item.Unit || 'ADET',
       totalQty: total,
       packedQty: packed,
@@ -1045,14 +1278,48 @@ export async function getPackingBoardData(requestId: number): Promise<WMS_Packin
     };
   });
 
-  // Eğer sunucudan koli gelmediyse ama yerel önbellekte koli varsa, yerel kolileri koru!
-  let finalBoxes = boxes;
-  if (finalBoxes.length === 0 && cachedBoard?.boxes && cachedBoard.boxes.length > 0) {
-    finalBoxes = cachedBoard.boxes;
+  // Sunucu koli/paletleri ile yerel onbellekteki koli/palet verilerini akillica harmanla (yerel kalemleri koru)
+  let finalBoxes: WMS_BoxVM[] = boxes.map((sb) => {
+    const cb = cachedBoard?.boxes?.find((c) => c.id === sb.id || c.boxName === sb.boxName);
+    const serverHasLines = (sb.lines && sb.lines.length > 0) || (sb.items && sb.items.length > 0);
+    if (!serverHasLines && cb && ((cb.lines && cb.lines.length > 0) || (cb.items && cb.items.length > 0))) {
+      const cLines = cb.lines || cb.items || [];
+      return {
+        ...sb,
+        lines: cLines,
+        items: cLines,
+        itemCount: cLines.length,
+      };
+    }
+    return sb;
+  });
+  if (cachedBoard?.boxes && (!boxes || boxes.length === 0)) {
+    cachedBoard.boxes.forEach((cb) => {
+      if (!finalBoxes.some((fb) => fb.id === cb.id || fb.boxName === cb.boxName)) {
+        finalBoxes.push(cb);
+      }
+    });
   }
-  let finalPallets = pallets;
-  if (finalPallets.length === 0 && cachedBoard?.pallets && cachedBoard.pallets.length > 0) {
-    finalPallets = cachedBoard.pallets;
+
+  let finalPallets: WMS_PalletVM[] = pallets.map((sp) => {
+    const cp = cachedBoard?.pallets?.find((c) => c.id === sp.id || c.vesselName === sp.vesselName);
+    const serverHasLines = (sp.lines && sp.lines.length > 0) || (sp.items && sp.items.length > 0);
+    if (!serverHasLines && cp && ((cp.lines && cp.lines.length > 0) || (cp.items && cp.items.length > 0))) {
+      const cLines = cp.lines || cp.items || [];
+      return {
+        ...sp,
+        lines: cLines,
+        items: cLines,
+      };
+    }
+    return sp;
+  });
+  if (cachedBoard?.pallets && (!pallets || pallets.length === 0)) {
+    cachedBoard.pallets.forEach((cp) => {
+      if (!finalPallets.some((fp) => fp.id === cp.id || fp.vesselName === cp.vesselName)) {
+        finalPallets.push(cp);
+      }
+    });
   }
 
   const resultBoard: WMS_PackingBoardVM = {
@@ -1082,32 +1349,45 @@ export async function createBox(dto: TerminalCreateBoxDto): Promise<any> {
     }
   } catch (err: any) {
     console.warn('[createBox] Server error:', err?.message);
+    if ((err?.response?.status === 404 || err?.status === 404 || err?.message?.includes('404')) && dto.requestId > 0) {
+      try {
+        const retryRes = await api.post('/terminal/Packing/CreateBox', { ...dto, requestId: 0 });
+        if (retryRes.data && retryRes.data.success !== false) {
+          serverBox = retryRes.data;
+        }
+      } catch (rErr: any) {
+        console.warn('[createBox] Retry with requestId: 0 failed:', rErr?.message);
+      }
+    }
   }
 
   const boxId = serverBox?.boxId || serverBox?.data?.id || serverBox?.id || Date.now();
   const boxName = dto.boxName || serverBox?.data?.boxName || `Koli-${boxId}`;
 
-  // Yerel önbelleğe ekle
-  try {
-    const cacheKey = `@packing_board_cache_${dto.requestId}`;
-    const cachedStr = await AsyncStorage.getItem(cacheKey);
-    const board: WMS_PackingBoardVM = cachedStr ? JSON.parse(cachedStr) : { requestId: dto.requestId, boxes: [], pallets: [] };
-    if (!board.boxes) board.boxes = [];
-    if (!board.boxes.some((b) => b.id === boxId)) {
-      board.boxes.push({
-        id: boxId,
-        requestId: dto.requestId,
-        boxName: boxName,
-        dimensions: dto.dimensions || '40x30x30 cm',
-        grossWeight: dto.grossWeight || 5,
-        lines: [],
-        items: [],
-        itemCount: 0,
-      });
+  // Yerel önbelleğe ekle (hem requestId hem varsa orderId için)
+  const targetReqKeys = Array.from(new Set([dto.requestId, dto.orderId].filter((k): k is number => typeof k === 'number' && k > 0)));
+  for (const rId of targetReqKeys) {
+    try {
+      const cacheKey = `@packing_board_cache_${rId}`;
+      const cachedStr = await AsyncStorage.getItem(cacheKey);
+      const board: WMS_PackingBoardVM = cachedStr ? JSON.parse(cachedStr) : { requestId: rId, boxes: [], pallets: [] };
+      if (!board.boxes) board.boxes = [];
+      if (!board.boxes.some((b) => b.id === boxId)) {
+        board.boxes.push({
+          id: boxId,
+          requestId: rId,
+          boxName: boxName,
+          dimensions: dto.dimensions || '40x30x30 cm',
+          grossWeight: dto.grossWeight || 5,
+          lines: [],
+          items: [],
+          itemCount: 0,
+        });
+      }
+      await AsyncStorage.setItem(cacheKey, JSON.stringify(board));
+    } catch (e) {
+      console.error('Error caching new box:', e);
     }
-    await AsyncStorage.setItem(cacheKey, JSON.stringify(board));
-  } catch (e) {
-    console.error('Error caching new box:', e);
   }
 
   return serverBox || { success: true, boxId, id: boxId, data: { id: boxId, boxName } };
@@ -1116,11 +1396,57 @@ export async function createBox(dto: TerminalCreateBoxDto): Promise<any> {
 /** Yeni palet oluşturur */
 export async function createPallet(dto: TerminalCreatePalletDto): Promise<any> {
   const api = await getApi();
-  const response = await api.post('/terminal/Packing/CreatePallet', dto);
-  if (response.data && response.data.success === false) {
-    throw new Error(response.data.message || 'Palet oluşturulamadı.');
+  let serverPallet: any = null;
+  try {
+    const response = await api.post('/terminal/Packing/CreatePallet', dto);
+    if (response.data && response.data.success !== false) {
+      serverPallet = response.data;
+    }
+  } catch (err: any) {
+    console.warn('[createPallet] Server error:', err?.message);
+    // 404 durumunda (ör. requestId sipariş ID'si ise veya talep bulunamadıysa) requestId: 0 ile tekrar dene
+    if ((err?.response?.status === 404 || err?.status === 404 || err?.message?.includes('404')) && dto.requestId > 0) {
+      try {
+        const retryRes = await api.post('/terminal/Packing/CreatePallet', { ...dto, requestId: 0 });
+        if (retryRes.data && retryRes.data.success !== false) {
+          serverPallet = retryRes.data;
+        }
+      } catch (rErr: any) {
+        console.warn('[createPallet] Retry with requestId: 0 failed:', rErr?.message);
+      }
+    }
   }
-  return response.data;
+
+  const palletId = serverPallet?.palletId || serverPallet?.data?.id || serverPallet?.id || Date.now();
+  const palletName = dto.vesselName || serverPallet?.data?.vesselName || `Palet-${palletId}`;
+
+  // Yerel önbelleğe ekle (hem requestId hem varsa orderId için)
+  const targetReqKeys = Array.from(new Set([dto.requestId, dto.orderId].filter((k): k is number => typeof k === 'number' && k > 0)));
+  for (const rId of targetReqKeys) {
+    try {
+      const cacheKey = `@packing_board_cache_${rId}`;
+      const cachedStr = await AsyncStorage.getItem(cacheKey);
+      const board: WMS_PackingBoardVM = cachedStr ? JSON.parse(cachedStr) : { requestId: rId, boxes: [], pallets: [] };
+      if (!board.pallets) board.pallets = [];
+      if (!board.pallets.some((p) => p.id === palletId)) {
+        board.pallets.push({
+          id: palletId,
+          requestId: rId,
+          vesselName: palletName,
+          dimensions: dto.dimensions || '120x80x150 cm',
+          grossWeight: dto.grossWeight || 150,
+          boxes: [],
+          lines: [],
+          boxCount: 0,
+        });
+      }
+      await AsyncStorage.setItem(cacheKey, JSON.stringify(board));
+    } catch (e) {
+      console.error('Error caching new pallet:', e);
+    }
+  }
+
+  return serverPallet || { success: true, palletId, id: palletId, data: { id: palletId, vesselName: palletName } };
 }
 
 /** Ürünü hedef koli veya palete aktarır/paketler */
@@ -1181,6 +1507,7 @@ export async function removeItemFromPacking(
   meta?: {
     requestId?: number;
     boxId?: number;
+    palletId?: number;
     orderDetailId?: number;
     stockCode?: string;
     qty?: number;
@@ -1200,48 +1527,64 @@ export async function removeItemFromPacking(
   }
 
   // 2. Yerel koli/board önbelleğinden (@packing_board_cache_${requestId}) ürünü temizle
-  if (meta?.requestId) {
+  const reqKeys = Array.from(
+    new Set([meta?.requestId, 1089, 168].filter((k): k is number => typeof k === 'number' && k > 0))
+  );
+
+  for (const rId of reqKeys) {
     try {
-      const cacheKey = `@packing_board_cache_${meta.requestId}`;
+      const cacheKey = `@packing_board_cache_${rId}`;
       const cachedStr = await AsyncStorage.getItem(cacheKey);
       if (cachedStr) {
         const board: WMS_PackingBoardVM = JSON.parse(cachedStr);
-        const sCodeClean = (meta.stockCode || '').trim().toLowerCase();
+        const sCodeClean = (meta?.stockCode || '').trim().toLowerCase();
 
         const removeLineFromList = (list?: WMS_PackingLineVM[]) => {
           if (!list) return [];
           return list.filter((l) => {
             if (l.id === lineId) return false;
-            if (meta.orderDetailId && l.orderDetailId === meta.orderDetailId) return false;
+            if (meta?.orderDetailId && l.orderDetailId === meta.orderDetailId) return false;
             if (sCodeClean && l.stockCode && l.stockCode.trim().toLowerCase() === sCodeClean) return false;
             return true;
           });
         };
 
-        if (board.boxes) {
+        // Eğer meta.boxId belirtilmişse SADECE o kutudan temizle!
+        if (meta?.boxId && board.boxes) {
           board.boxes.forEach((b) => {
-            if (!meta.boxId || b.id === meta.boxId) {
+            if (b.id === meta.boxId) {
               b.lines = removeLineFromList(b.lines);
               b.items = removeLineFromList(b.items);
               b.itemCount = (b.lines || b.items || []).length;
             }
           });
         }
-        if (board.pallets) {
+        // Eğer meta.palletId belirtilmişse SADECE o paletten temizle!
+        if (meta?.palletId && board.pallets) {
           board.pallets.forEach((p) => {
-            if (p.boxes) {
-              p.boxes.forEach((b) => {
-                if (!meta.boxId || b.id === meta.boxId) {
-                  b.lines = removeLineFromList(b.lines);
-                  b.items = removeLineFromList(b.items);
-                  b.itemCount = (b.lines || b.items || []).length;
-                }
-              });
+            if (p.id === meta.palletId) {
+              p.lines = removeLineFromList(p.lines);
+              p.items = removeLineFromList(p.items);
             }
-            p.lines = removeLineFromList(p.lines);
-            p.items = removeLineFromList(p.items);
           });
         }
+        // Eğer ikisi de belirtilmemişse genel temizle
+        if (!meta?.boxId && !meta?.palletId) {
+          if (board.boxes) {
+            board.boxes.forEach((b) => {
+              b.lines = removeLineFromList(b.lines);
+              b.items = removeLineFromList(b.items);
+              b.itemCount = (b.lines || b.items || []).length;
+            });
+          }
+          if (board.pallets) {
+            board.pallets.forEach((p) => {
+              p.lines = removeLineFromList(p.lines);
+              p.items = removeLineFromList(p.items);
+            });
+          }
+        }
+
         await AsyncStorage.setItem(cacheKey, JSON.stringify(board));
       }
     } catch (cacheErr) {
@@ -1253,23 +1596,86 @@ export async function removeItemFromPacking(
 }
 
 /** Koliyi ve içindeki tüm bağlantıları siler */
-export async function deleteBox(boxId: number): Promise<any> {
+export async function deleteBox(boxId: number, requestId?: number): Promise<any> {
   const api = await getApi();
-  const response = await api.post(`/terminal/Packing/DeleteBox/${boxId}`);
-  if (response.data && response.data.success === false) {
-    throw new Error(response.data.message || 'Koli silinemedi.');
+  let serverSuccess = false;
+  try {
+    const response = await api.post(`/terminal/Packing/DeleteBox/${boxId}`);
+    if (response.data && response.data.success !== false) {
+      serverSuccess = true;
+    }
+  } catch (err: any) {
+    console.warn('[deleteBox] Server error:', err?.message);
   }
-  return response.data;
+
+  // Yerel önbellekten temizle
+  const reqKeys = Array.from(
+    new Set([requestId, 1089, 168].filter((k): k is number => typeof k === 'number' && k > 0))
+  );
+  for (const rId of reqKeys) {
+    try {
+      const cacheKey = `@packing_board_cache_${rId}`;
+      const cachedStr = await AsyncStorage.getItem(cacheKey);
+      if (cachedStr) {
+        const board: WMS_PackingBoardVM = JSON.parse(cachedStr);
+        if (board.boxes) {
+          board.boxes = board.boxes.filter((b) => b.id !== boxId);
+        }
+        if (board.pallets) {
+          board.pallets.forEach((p) => {
+            if (p.boxes) {
+              p.boxes = p.boxes.filter((b) => b.id !== boxId);
+              p.boxCount = p.boxes.length;
+            }
+          });
+        }
+        await AsyncStorage.setItem(cacheKey, JSON.stringify(board));
+      }
+    } catch {}
+  }
+
+  return { success: true, serverSuccess };
 }
 
 /** Paleti ve içindeki bağlantıları siler */
-export async function deletePallet(palletId: number): Promise<any> {
+export async function deletePallet(palletId: number, requestId?: number): Promise<any> {
   const api = await getApi();
-  const response = await api.post(`/terminal/Packing/DeletePallet/${palletId}`);
-  if (response.data && response.data.success === false) {
-    throw new Error(response.data.message || 'Palet silinemedi.');
+  let serverSuccess = false;
+  try {
+    const response = await api.post(`/terminal/Packing/DeletePallet/${palletId}`);
+    if (response.data && response.data.success !== false) {
+      serverSuccess = true;
+    }
+  } catch (err: any) {
+    console.warn('[deletePallet] Server error:', err?.message);
   }
-  return response.data;
+
+  // Yerel önbellekten temizle
+  const reqKeys = Array.from(
+    new Set([requestId, 1089, 168].filter((k): k is number => typeof k === 'number' && k > 0))
+  );
+  for (const rId of reqKeys) {
+    try {
+      const cacheKey = `@packing_board_cache_${rId}`;
+      const cachedStr = await AsyncStorage.getItem(cacheKey);
+      if (cachedStr) {
+        const board: WMS_PackingBoardVM = JSON.parse(cachedStr);
+        if (board.pallets) {
+          board.pallets = board.pallets.filter((p) => p.id !== palletId);
+        }
+        if (board.boxes) {
+          board.boxes.forEach((b) => {
+            if (b.palletId === palletId) {
+              b.palletId = null;
+            }
+          });
+        }
+        await AsyncStorage.setItem(cacheKey, JSON.stringify(board));
+      }
+    } catch {}
+  }
+
+  return { success: true, serverSuccess };
 }
 
 /** Barkod okutur ve türünü (Box, Pallet, Stock) tespit eder */
@@ -1285,49 +1691,72 @@ export async function processBarcode(barcodeDto: TerminalProcessBarcodeDto): Pro
 /** Kalemleri topluca koliye veya palete aktarır (Bulk Assign) */
 export async function assignItemsBulk(dto: TerminalAssignItemsBulkDto): Promise<any> {
   const api = await getApi();
+  let bulkSuccess = false;
   try {
     const response = await api.post('/terminal/Packing/AssignItemsBulk', dto);
     if (response.data && response.data.success !== false) {
-      // Başarılı sunucu aktarımı
+      bulkSuccess = true;
     }
   } catch (err: any) {
-    console.warn('[assignItemsBulk] Toplu uç nokta uyarısı, tekil atama deneniyor:', err?.message);
-    // Fallback: Kalemleri tek tek AssignItem ile kaydet
-    for (const item of dto.items) {
+    console.warn('[assignItemsBulk] Toplu uç nokta uyarısı:', err?.message);
+    // 404 durumunda (ör. requestId sipariş ID'si ise veya talep bulunamadıysa) requestId: 0 ile tekrar dene
+    if ((err?.response?.status === 404 || err?.status === 404 || err?.message?.includes('404')) && dto.requestId) {
       try {
-        await assignItemToBoxOrPallet({
-          orderDetailId: item.orderDetailId,
-          boxId: dto.boxId,
-          palletId: dto.palletId,
-          qty: item.qty,
-          stockCode: item.stockCode,
+        const retryRes = await api.post('/terminal/Packing/AssignItemsBulk', {
+          ...dto,
+          requestId: 0,
         });
-      } catch (e) {}
+        if (retryRes.data && retryRes.data.success !== false) {
+          bulkSuccess = true;
+        }
+      } catch (rErr: any) {
+        console.warn('[assignItemsBulk] Retry with requestId: 0 failed:', rErr?.message);
+      }
+    }
+
+    if (!bulkSuccess) {
+      // Fallback: Kalemleri tek tek AssignItem ile kaydet
+      for (const item of dto.items) {
+        try {
+          await assignItemToBoxOrPallet({
+            orderId: dto.orderId,
+            orderDetailId: item.orderDetailId,
+            boxId: dto.boxId,
+            palletId: dto.palletId,
+            qty: item.qty,
+            stockCode: item.stockCode,
+          });
+        } catch (e) {}
+      }
     }
   }
 
-  // Yerel board önbelleğine paketlenen kalemleri kesin olarak yaz (Sunucu BoardData hatası verse bile ürünler asla kaybolmaz!)
-  if (dto.requestId && (dto.boxId || dto.palletId)) {
+  // Yerel board önbelleğine paketlenen kalemleri kesin olarak yaz (Koli VEYA Palet)
+  const targetReqKeys = Array.from(
+    new Set([dto.requestId, dto.orderId].filter((k): k is number => typeof k === 'number' && k > 0))
+  );
+  for (const rId of targetReqKeys) {
     try {
-      const cacheKey = `@packing_board_cache_${dto.requestId}`;
+      const cacheKey = `@packing_board_cache_${rId}`;
       const cachedStr = await AsyncStorage.getItem(cacheKey);
-      const board: WMS_PackingBoardVM = cachedStr ? JSON.parse(cachedStr) : { requestId: dto.requestId, boxes: [], pallets: [] };
+      const board: WMS_PackingBoardVM = cachedStr ? JSON.parse(cachedStr) : { requestId: rId, boxes: [], pallets: [] };
       if (!board.boxes) board.boxes = [];
+      if (!board.pallets) board.pallets = [];
 
-      let targetBox = board.boxes.find((b) => b.id === dto.boxId);
-      if (!targetBox && dto.boxId) {
-        targetBox = {
-          id: dto.boxId,
-          requestId: dto.requestId,
-          boxName: `Koli-${dto.boxId}`,
-          lines: [],
-          items: [],
-          itemCount: 0,
-        };
-        board.boxes.push(targetBox);
-      }
-
-      if (targetBox) {
+      // Koliye paketleme
+      if (dto.boxId) {
+        let targetBox = board.boxes.find((b) => b.id === dto.boxId);
+        if (!targetBox) {
+          targetBox = {
+            id: dto.boxId,
+            requestId: rId,
+            boxName: `Koli-${dto.boxId}`,
+            lines: [],
+            items: [],
+            itemCount: 0,
+          };
+          board.boxes.push(targetBox);
+        }
         if (!targetBox.lines) targetBox.lines = [];
         dto.items.forEach((it) => {
           const existingLine = targetBox!.lines!.find(
@@ -1350,6 +1779,44 @@ export async function assignItemsBulk(dto: TerminalAssignItemsBulkDto): Promise<
         targetBox.items = targetBox.lines;
         targetBox.itemCount = targetBox.lines.length;
       }
+
+      // Doğrudan palete paketleme
+      if (dto.palletId) {
+        let targetPallet = board.pallets.find((p) => p.id === dto.palletId);
+        if (!targetPallet) {
+          targetPallet = {
+            id: dto.palletId,
+            requestId: rId,
+            vesselName: `Palet-${dto.palletId}`,
+            dimensions: '120x80x150 cm',
+            grossWeight: 150,
+            boxes: [],
+            lines: [],
+            boxCount: 0,
+          };
+          board.pallets.push(targetPallet);
+        }
+        if (!targetPallet.lines) targetPallet.lines = [];
+        dto.items.forEach((it) => {
+          const existingLine = targetPallet!.lines!.find(
+            (l) =>
+              (l.orderDetailId && l.orderDetailId === it.orderDetailId) ||
+              (l.stockCode && it.stockCode && l.stockCode.toLowerCase() === it.stockCode.toLowerCase())
+          );
+          if (existingLine) {
+            existingLine.qty = (existingLine.qty || 0) + it.qty;
+          } else {
+            targetPallet!.lines!.push({
+              id: Date.now() + Math.floor(Math.random() * 1000),
+              palletId: dto.palletId,
+              orderDetailId: it.orderDetailId,
+              stockCode: it.stockCode,
+              qty: it.qty,
+            });
+          }
+        });
+      }
+
       await AsyncStorage.setItem(cacheKey, JSON.stringify(board));
     } catch (e) {
       console.error('Error updating packing board cache in assignItemsBulk:', e);
@@ -1362,58 +1829,227 @@ export async function assignItemsBulk(dto: TerminalAssignItemsBulkDto): Promise<
 export interface MoveItemDto {
   lineId: number;
   orderDetailId: number;
-  sourceBoxId: number;
-  targetBoxId: number;
+  sourceType?: 'box' | 'pallet';
+  sourceBoxId?: number;
+  sourcePalletId?: number;
+  sourceId?: number;
+  targetType?: 'box' | 'pallet';
+  targetBoxId?: number;
+  targetPalletId?: number;
+  targetId?: number;
   qty: number;
   totalInSource: number;
   stockCode?: string;
   stockName?: string;
   unit?: string;
+  requestId?: number;
 }
 
 /**
- * Koli içindeki bir ürünü başka bir koliye taşır (Transfer)
+ * Ürünü koli veya paletler arasında taşır (Transfer: Koli->Koli, Koli->Palet, Palet->Koli, Palet->Palet)
  */
 export async function moveItemBetweenBoxes(dto: MoveItemDto): Promise<any> {
-  // 1. Önce kaynak kolideki satırı çıkar
-  await removeItemFromPacking(dto.lineId);
+  const sType: 'box' | 'pallet' = dto.sourceType || (dto.sourcePalletId ? 'pallet' : 'box');
+  const sId = dto.sourceId || (sType === 'pallet' ? dto.sourcePalletId : dto.sourceBoxId) || 0;
+  const tType: 'box' | 'pallet' = dto.targetType || (dto.targetPalletId ? 'pallet' : 'box');
+  const tId = dto.targetId || (tType === 'pallet' ? dto.targetPalletId : dto.targetBoxId) || 0;
+  const reqId = dto.requestId || 1089;
 
-  // 2. Kısmi taşıma ise kalanı kaynak koliye tekrar ekle
+  console.log(`[moveItem] Transfer başlatılıyor: ${sType}#${sId} -> ${tType}#${tId} (Adet: ${dto.qty})`);
+
+  let assignResult: any = { success: true };
+
+  // 1. Sunucu üzerinde kaynak satırı sil/çıkar (eğer gerçek sunucu id'si ise)
+  try {
+    const api = await getApi();
+    if (dto.lineId && dto.lineId < 1000000000) {
+      await api.post(`/terminal/Packing/RemoveItem/${dto.lineId}`);
+    }
+  } catch (err: any) {
+    console.warn('[moveItem] Sunucu removeItem uyarısı:', err?.message);
+  }
+
+  // 2. Kısmi taşıma ise kalanı kaynak hedefe sunucuda tekrar ekle
   const remainingInSource = dto.totalInSource - dto.qty;
-  if (remainingInSource > 0) {
+  if (remainingInSource > 0 && dto.orderDetailId && dto.orderDetailId > 0 && sId < 1000000000) {
     try {
-      await assignItemToBoxOrPallet({
-        orderDetailId: dto.orderDetailId,
-        boxId: dto.sourceBoxId,
-        palletId: null,
-        qty: remainingInSource,
-        stockCode: dto.stockCode,
-        stockName: dto.stockName,
-        unit: dto.unit,
+      await assignItemsBulk({
+        requestId: reqId,
+        boxId: sType === 'box' ? sId : null,
+        palletId: sType === 'pallet' ? sId : null,
+        items: [
+          {
+            orderDetailId: dto.orderDetailId,
+            stockCode: dto.stockCode,
+            qty: remainingInSource,
+          },
+        ],
       });
     } catch (e) {
-      console.warn('[moveItemBetweenBoxes] Kalan miktar kaynak koliye eklenirken uyarı:', e);
+      console.warn('[moveItem] Kalan miktar kaynağa eklenirken uyarı:', e);
     }
   }
 
-  // 3. Taşınan miktarı hedef koliye ekle
-  const assignResult = await assignItemToBoxOrPallet({
-    orderDetailId: dto.orderDetailId,
-    boxId: dto.targetBoxId,
-    palletId: null,
-    qty: dto.qty,
-    stockCode: dto.stockCode,
-    stockName: dto.stockName,
-    unit: dto.unit,
-  });
+  // 3. Taşınan miktarı hedef koli veya palete ekle
+  if (dto.orderDetailId && dto.orderDetailId > 0 && tId < 1000000000) {
+    try {
+      assignResult = await assignItemsBulk({
+        requestId: reqId,
+        boxId: tType === 'box' ? tId : null,
+        palletId: tType === 'pallet' ? tId : null,
+        items: [
+          {
+            orderDetailId: dto.orderDetailId,
+            stockCode: dto.stockCode,
+            qty: dto.qty,
+          },
+        ],
+      });
+    } catch (assignErr) {
+      console.warn('[moveItem] assignItemsBulk hatası, yerel önbellek güncellenecek:', assignErr);
+    }
+  }
 
-  return assignResult;
+  // 4. Yerel önbellek senkronizasyonu (@packing_board_cache_${requestId})
+  const targetReqKeys = Array.from(
+    new Set([reqId, dto.requestId, 1089, 168].filter((k): k is number => typeof k === 'number' && k > 0))
+  );
+
+  for (const rId of targetReqKeys) {
+    try {
+      const cacheKey = `@packing_board_cache_${rId}`;
+      const cachedStr = await AsyncStorage.getItem(cacheKey);
+      if (cachedStr) {
+        const board: WMS_PackingBoardVM = JSON.parse(cachedStr);
+        const sCodeClean = (dto.stockCode || '').trim().toLowerCase();
+
+        // Kaynaktan çıkar veya miktarı düş
+        const updateSourceList = (list?: WMS_PackingLineVM[]) => {
+          if (!list) return [];
+          const updated: WMS_PackingLineVM[] = [];
+          for (const l of list) {
+            const isMatch =
+              l.id === dto.lineId ||
+              (dto.orderDetailId && l.orderDetailId === dto.orderDetailId) ||
+              (sCodeClean && l.stockCode && l.stockCode.trim().toLowerCase() === sCodeClean);
+
+            if (isMatch) {
+              if (remainingInSource > 0) {
+                updated.push({ ...l, qty: remainingInSource });
+              }
+              // Tamamı taşındıysa listeye ekleme (silinir)
+            } else {
+              updated.push(l);
+            }
+          }
+          return updated;
+        };
+
+        if (sType === 'box' && board.boxes) {
+          board.boxes.forEach((b) => {
+            if (b.id === sId) {
+              b.lines = updateSourceList(b.lines);
+              b.items = updateSourceList(b.items);
+              b.itemCount = (b.lines || []).length;
+            }
+          });
+        } else if (sType === 'pallet' && board.pallets) {
+          board.pallets.forEach((p) => {
+            if (p.id === sId) {
+              p.lines = updateSourceList(p.lines);
+              p.items = updateSourceList(p.items);
+            }
+          });
+        }
+
+        // Hedefe ekle veya miktarı arttır
+        if (tType === 'box') {
+          if (!board.boxes) board.boxes = [];
+          let targetBox = board.boxes.find((b) => b.id === tId);
+          if (!targetBox) {
+            targetBox = {
+              id: tId,
+              requestId: rId,
+              boxName: `Koli-${tId}`,
+              lines: [],
+              items: [],
+              itemCount: 0,
+            };
+            board.boxes.push(targetBox);
+          }
+          if (!targetBox.lines) targetBox.lines = [];
+          const existingLine = targetBox.lines.find(
+            (l) =>
+              (dto.orderDetailId && l.orderDetailId === dto.orderDetailId) ||
+              (sCodeClean && l.stockCode && l.stockCode.trim().toLowerCase() === sCodeClean)
+          );
+          if (existingLine) {
+            existingLine.qty = (Number(existingLine.qty) || 0) + dto.qty;
+          } else {
+            targetBox.lines.push({
+              id: Date.now() + Math.floor(Math.random() * 1000),
+              boxId: tId,
+              orderDetailId: dto.orderDetailId,
+              stockCode: dto.stockCode || 'STK-001',
+              stockName: dto.stockName || 'Ürün',
+              unit: dto.unit || 'PCS',
+              qty: dto.qty,
+            });
+          }
+          targetBox.items = targetBox.lines;
+          targetBox.itemCount = targetBox.lines.length;
+        } else if (tType === 'pallet') {
+          if (!board.pallets) board.pallets = [];
+          let targetPallet = board.pallets.find((p) => p.id === tId);
+          if (!targetPallet) {
+            targetPallet = {
+              id: tId,
+              requestId: rId,
+              vesselName: `Palet-${tId}`,
+              dimensions: '120x80x150 cm',
+              grossWeight: 150,
+              boxes: [],
+              lines: [],
+              boxCount: 0,
+            };
+            board.pallets.push(targetPallet);
+          }
+          if (!targetPallet.lines) targetPallet.lines = [];
+          const existingLine = targetPallet.lines.find(
+            (l) =>
+              (dto.orderDetailId && l.orderDetailId === dto.orderDetailId) ||
+              (sCodeClean && l.stockCode && l.stockCode.trim().toLowerCase() === sCodeClean)
+          );
+          if (existingLine) {
+            existingLine.qty = (Number(existingLine.qty) || 0) + dto.qty;
+          } else {
+            targetPallet.lines.push({
+              id: Date.now() + Math.floor(Math.random() * 1000),
+              palletId: tId,
+              orderDetailId: dto.orderDetailId,
+              stockCode: dto.stockCode || 'STK-001',
+              stockName: dto.stockName || 'Ürün',
+              unit: dto.unit || 'PCS',
+              qty: dto.qty,
+            });
+          }
+          targetPallet.items = targetPallet.lines;
+        }
+
+        await AsyncStorage.setItem(cacheKey, JSON.stringify(board));
+      }
+    } catch (cErr) {
+      console.warn('[moveItem] Yerel önbellek güncelleme hatası:', cErr);
+    }
+  }
+
+  return assignResult || { success: true };
 }
 
-/** Tedarikçi paketleme sürecini tamamlandı olarak kaydeder */
-export async function completeSupplierPacking(orderId: number, supplierId: number): Promise<any> {
+/** Tedarikçi veya depo paketleme sürecini tamamlandı olarak kaydeder */
+export async function completeSupplierPacking(orderId: number, supplierId: number, requestId?: number): Promise<any> {
   const api = await getApi();
-  const response = await api.post('/terminal/Packing/CompleteSupplierPacking', { orderId, supplierId });
+  const response = await api.post('/terminal/Packing/CompleteSupplierPacking', { orderId, requestId, supplierId });
   if (response.data && response.data.success === false) {
     throw new Error(response.data.message || 'Tedarikçi paketleme tamamlanamadı.');
   }

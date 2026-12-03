@@ -1,0 +1,3 @@
+D:\GITHUB\BLUEHUBTERM\obj\Debug\net9.0\AppMain.dll
+D:\GITHUB\BLUEHUBTERM\obj\Debug\net9.0\refint\AppMain.dll
+D:\GITHUB\BLUEHUBTERM\obj\Debug\net9.0\AppMain.pdb

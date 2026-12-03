@@ -17,10 +17,22 @@ import { CustomIcon } from '../components/CustomIcon';
 import { TopAppBar } from '../components/TopAppBar';
 import { Colors, Typography, Spacing, BorderRadius, Shadow } from '../theme';
 import { useBarcode } from '../hooks/useBarcode';
-import { addStock, updateStock, printLabel, getStocks, Stock } from '../services/inventory';
+import {
+  addStock,
+  updateStock,
+  updateStockShelfAddress,
+  printLabel,
+  getStocks,
+  getWarehouses,
+  resolveEffectiveStockWarehouseId,
+  Warehouse,
+  Stock,
+  clearStocksCache,
+} from '../services/inventory';
 import { useUIStore } from '../store/uiStore';
 import { FeedbackService } from '../services/feedback';
 import { useSettingsStore } from '../store/settingsStore';
+import { Modal } from 'react-native';
 import { sendCpclToPrinter, executePrintJob } from '../services/printHelper';
 import { CameraScannerModal } from '../components/CameraScannerModal';
 import { SafeKeyboardScrollView } from '../components/SafeKeyboardScrollView';
@@ -63,11 +75,24 @@ export function StockAddEditScreen() {
   const route = useRoute<any>();
   const insets = useSafeAreaInsets();
   const showToast = useUIStore((s) => s.showToast);
-  const { activePrinterId, activePrinterIp, activePrinterPort } = useSettingsStore();
+  const { activePrinterId, activePrinterIp, activePrinterPort, activeWarehouseId, activeWarehouseName } = useSettingsStore();
 
   const existingProduct = route.params?.product as Stock | undefined;
   const initialBarcode = route.params?.barcode || '';
   const isEditMode = !!existingProduct;
+
+  const routeWarehouseId = route.params?.warehouseId ? Number(route.params.warehouseId) : null;
+  const resolvedInitialWhId = isEditMode
+    ? ((existingProduct?.warehouseId && Number(existingProduct.warehouseId) > 0)
+        ? Number(existingProduct.warehouseId)
+        : (routeWarehouseId && routeWarehouseId > 0 ? routeWarehouseId : (activeWarehouseId && activeWarehouseId > 0 ? activeWarehouseId : 1)))
+    : (routeWarehouseId && routeWarehouseId > 0
+        ? routeWarehouseId
+        : (activeWarehouseId && activeWarehouseId > 0 ? activeWarehouseId : 1));
+
+  const [selectedWarehouseId, setSelectedWarehouseId] = useState<number>(resolvedInitialWhId);
+  const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
+  const [showWarehousePicker, setShowWarehousePicker] = useState(false);
 
   const [barcode, setBarcode] = useState(existingProduct?.barCode || initialBarcode);
   const [showCameraScanner, setShowCameraScanner] = useState(false);
@@ -80,8 +105,23 @@ export function StockAddEditScreen() {
   const [shelfAddress, setShelfAddress] = useState(existingProduct?.shelfAddress || '');
   const [qty, setQty] = useState(existingProduct?.qty !== undefined ? String(existingProduct.qty) : '0');
   const [impaCode, setImpaCode] = useState(existingProduct?.impaCode || '');
+  const [description, setDescription] = useState(existingProduct?.description || existingProduct?.remarks || '');
 
   const [saving, setSaving] = useState(false);
+
+  // Depo listesini yükle
+  useEffect(() => {
+    (async () => {
+      try {
+        const whList = await getWarehouses();
+        if (Array.isArray(whList)) {
+          setWarehouses(whList);
+        }
+      } catch {
+        // Depo listesi alınamazsa seçili / varsayılan ID (1) ile devam edilir
+      }
+    })();
+  }, []);
 
   // Yeni stok kartı oluştururken stok kodu boşsa arka planda sıradaki kodu hazırla
   useEffect(() => {
@@ -116,8 +156,8 @@ export function StockAddEditScreen() {
       let finalBarcode = barcode.trim();
       let finalStockCode = stockCode.trim();
 
-      // Barkod veya Stok Kodu boş ise sistem otomatik olarak benzersiz değerler üretir
-      if (!finalBarcode || !finalStockCode) {
+      // Yalnızca yeni stok kartı eklenirken barkod veya stok kodu boşsa sistem otomatik üretir
+      if (!isEditMode) {
         let allStocks: Stock[] = [];
         try {
           allStocks = await getStocks();
@@ -125,7 +165,7 @@ export function StockAddEditScreen() {
           console.warn('Mevcut stoklar getirilemedi:', err);
         }
 
-        // 1. Barkod boşsa otomatik üret
+        // 1. Yeni üründe barkod boşsa otomatik üret
         if (!finalBarcode) {
           const existingBarcodes = new Set(
             allStocks.map(s => s.barCode?.trim()).filter(Boolean)
@@ -143,18 +183,28 @@ export function StockAddEditScreen() {
           showToast({ message: 'Barkodsuz ürün için benzersiz barkod üretildi: ' + finalBarcode, type: 'info' });
         }
 
-        // 2. Stok Kodu boşsa otomatik üret
+        // 2. Yeni üründe stok kodu boşsa otomatik üret
         if (!finalStockCode) {
           finalStockCode = generateNextStockCode(allStocks);
           setStockCode(finalStockCode);
           showToast({ message: 'Stok kodu otomatik üretildi: ' + finalStockCode, type: 'info' });
         }
+      } else {
+        // Düzenleme modunda: Boş bırakıldıysa eski barkod/stok kodu korunsun veya boşsa null olsun
+        finalBarcode = finalBarcode || existingProduct?.barCode || '';
+        finalStockCode = finalStockCode || existingProduct?.stockCode || '';
       }
+
+      const effectiveWarehouseId =
+        selectedWarehouseId && Number(selectedWarehouseId) > 0
+          ? Number(selectedWarehouseId)
+          : resolveEffectiveStockWarehouseId(route.params?.warehouseId);
 
       const payload: any = {
         id: isEditMode ? existingProduct.id : 0,
         companyId: existingProduct?.companyId || route.params?.companyId || null,
-        barCode: finalBarcode,
+        warehouseId: effectiveWarehouseId,
+        barCode: finalBarcode || null,
         stockCode: finalStockCode,
         stockName: stockName.trim(),
         stockNameTr: stockNameTr.trim() || null,
@@ -164,17 +214,34 @@ export function StockAddEditScreen() {
         qty: parseFloat(qty) || 0,
         shelfAddress: shelfAddress.trim() || null,
         impaCode: impaCode.trim() || null,
+        description: description.trim() || null,
         photoUrl: existingProduct?.photoUrl || existingProduct?.photo || existingProduct?.imageUrl || null,
       };
 
-
       let result;
       if (isEditMode) {
-        result = await updateStock(payload);
+        try {
+          result = await updateStock(payload);
+        } catch (upErr: any) {
+          // Eğer genel updateStock hata verirse ve raf adresi değiştirildiyse, UpdateShelf'i doğrudan çağır
+          if (shelfAddress.trim() !== (existingProduct.shelfAddress || '').trim()) {
+            await updateStockShelfAddress(existingProduct.id, shelfAddress.trim());
+          } else {
+            throw upErr;
+          }
+        }
+        // Raf adresi değiştiyse raf konumunu doğrudan da doğrula
+        if (shelfAddress.trim() && shelfAddress.trim() !== (existingProduct.shelfAddress || '').trim()) {
+          try {
+            await updateStockShelfAddress(existingProduct.id, shelfAddress.trim());
+          } catch (shErr) {}
+        }
+        clearStocksCache();
         FeedbackService.playSuccess();
         showToast({ message: 'Stok kartı başarıyla güncellendi.', type: 'success' });
       } else {
         result = await addStock(payload);
+        clearStocksCache();
         FeedbackService.playSuccess();
         showToast({ message: 'Stok kartı başarıyla eklendi.', type: 'success' });
       }
@@ -200,7 +267,10 @@ export function StockAddEditScreen() {
                     printerIp: activePrinterIp,
                     printerPort: activePrinterPort,
                     barcode: codeToPrint,
+                    stockCode: payload.stockCode || codeToPrint,
                     title: stockName || 'BLUEHUB STOK ETİKETİ',
+                    impaCode: payload.impaCode,
+                    shelfAddress: payload.shelfAddress,
                     quantity: 1,
                   });
                   showToast({ message: 'Etiket yazıcıya gönderildi.', type: 'success' });
@@ -256,6 +326,28 @@ export function StockAddEditScreen() {
           )}
 
           <View style={styles.card}>
+            {/* Depo Seçimi (Varsayılan: Seçili depo veya ID = 1) */}
+            <View style={styles.inputGroup}>
+              <Text style={styles.label}>DEPO (SEÇİLMEZSE VARSAYILAN ID: 1)</Text>
+              <TouchableOpacity
+                style={styles.warehouseSelectBtn}
+                onPress={() => setShowWarehousePicker(true)}
+                activeOpacity={0.7}
+              >
+                <CustomIcon name="warehouse" size={18} color={Colors.primary} />
+                <Text style={styles.warehouseSelectText} numberOfLines={1}>
+                  {warehouses.find((w) => w.id === selectedWarehouseId)?.warehouseName ||
+                    (selectedWarehouseId === activeWarehouseId && activeWarehouseName
+                      ? activeWarehouseName
+                      : `Varsayılan Depo (ID: ${selectedWarehouseId})`)}
+                </Text>
+                <View style={styles.warehouseIdBadge}>
+                  <Text style={styles.warehouseIdBadgeText}>ID: {selectedWarehouseId}</Text>
+                </View>
+                <CustomIcon name="chevron-down" size={18} color={Colors.outline} />
+              </TouchableOpacity>
+            </View>
+
             {/* Barkod */}
             <View style={styles.inputGroup}>
               <Text style={styles.label}>BARKOD (OPSİYONEL)</Text>
@@ -401,6 +493,21 @@ export function StockAddEditScreen() {
               </View>
             </View>
 
+            {/* Açıklama */}
+            <View style={styles.inputGroup}>
+              <Text style={styles.label}>AÇIKLAMA</Text>
+              <TextInput
+                style={[styles.input, styles.textArea]}
+                placeholder="Örn: 1 BOX / 144 PCS veya paketleme notu..."
+                placeholderTextColor={Colors.outline}
+                value={description}
+                onChangeText={setDescription}
+                multiline={true}
+                numberOfLines={3}
+                onFocus={() => scrollTo(490)}
+              />
+            </View>
+
             {/* Kaydet Butonu */}
             <TouchableOpacity
               style={styles.saveButton}
@@ -422,6 +529,79 @@ export function StockAddEditScreen() {
           setBarcode(scannedCode);
         }}
       />
+
+      {/* Depo Seçim Modalı */}
+      <Modal
+        visible={showWarehousePicker}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setShowWarehousePicker(false)}
+      >
+        <View style={styles.whModalOverlay}>
+          <View style={styles.whModalContainer}>
+            <View style={styles.whModalHeader}>
+              <Text style={styles.whModalTitle}>Depo Seçin</Text>
+              <TouchableOpacity onPress={() => setShowWarehousePicker(false)} style={styles.whModalCloseBtn}>
+                <CustomIcon name="close" size={22} color={Colors.onSurface} />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView contentContainerStyle={styles.whModalList}>
+              {!warehouses.some((w) => w.id === 1) && (
+                <TouchableOpacity
+                  style={[styles.whModalItem, selectedWarehouseId === 1 && styles.whModalItemActive]}
+                  onPress={() => {
+                    setSelectedWarehouseId(1);
+                    setShowWarehousePicker(false);
+                  }}
+                >
+                  <CustomIcon
+                    name={selectedWarehouseId === 1 ? 'radiobox-marked' : 'radiobox-blank'}
+                    size={20}
+                    color={selectedWarehouseId === 1 ? Colors.primary : Colors.outline}
+                  />
+                  <View style={{ flex: 1 }}>
+                    <Text style={[styles.whModalItemName, selectedWarehouseId === 1 && { color: Colors.primary }]}>
+                      Varsayılan Depo (Seçim Yok)
+                    </Text>
+                    <Text style={styles.whModalItemCode}>WarehouseId = 1</Text>
+                  </View>
+                  {selectedWarehouseId === 1 && <Text style={styles.whSelectedBadge}>SEÇİLİ</Text>}
+                </TouchableOpacity>
+              )}
+
+              {warehouses.map((w) => {
+                const isSelected = selectedWarehouseId === w.id;
+                return (
+                  <TouchableOpacity
+                    key={w.id}
+                    style={[styles.whModalItem, isSelected && styles.whModalItemActive]}
+                    onPress={() => {
+                      setSelectedWarehouseId(w.id);
+                      setShowWarehousePicker(false);
+                    }}
+                  >
+                    <CustomIcon
+                      name={isSelected ? 'radiobox-marked' : 'radiobox-blank'}
+                      size={20}
+                      color={isSelected ? Colors.primary : Colors.outline}
+                    />
+                    <View style={{ flex: 1 }}>
+                      <Text style={[styles.whModalItemName, isSelected && { color: Colors.primary }]}>
+                        {w.warehouseName || w.warehouseCode || `Depo #${w.id}`}
+                      </Text>
+                      <Text style={styles.whModalItemCode}>
+                        ID: {w.id}{w.warehouseCode ? ` • ${w.warehouseCode}` : ''}
+                      </Text>
+                    </View>
+                    {isSelected && <Text style={styles.whSelectedBadge}>SEÇİLİ</Text>}
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -461,6 +641,11 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12,
     fontSize: 14,
     color: Colors.onSurface,
+  },
+  textArea: {
+    height: 68,
+    textAlignVertical: 'top',
+    paddingTop: 8,
   },
   barcodeInputRow: {
     flexDirection: 'row',
@@ -518,5 +703,99 @@ const styles = StyleSheet.create({
     fontSize: 14,
     fontWeight: 'bold',
     color: Colors.primary,
+  },
+  warehouseSelectBtn: {
+    height: 42,
+    backgroundColor: Colors.surfaceContainerLow,
+    borderRadius: BorderRadius.xs,
+    borderWidth: 1,
+    borderColor: Colors.outlineVariant,
+    paddingHorizontal: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  warehouseSelectText: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '600',
+    color: Colors.onSurface,
+  },
+  warehouseIdBadge: {
+    backgroundColor: '#EEF2FF',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
+  },
+  warehouseIdBadgeText: {
+    fontSize: 11,
+    fontWeight: 'bold',
+    color: Colors.primary,
+  },
+  whModalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    justifyContent: 'flex-end',
+  },
+  whModalContainer: {
+    backgroundColor: Colors.surface,
+    borderTopLeftRadius: BorderRadius.lg,
+    borderTopRightRadius: BorderRadius.lg,
+    maxHeight: '70%',
+    paddingBottom: 20,
+  },
+  whModalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    borderBottomWidth: 1,
+    borderBottomColor: Colors.outlineVariant,
+  },
+  whModalTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: Colors.onSurface,
+  },
+  whModalCloseBtn: {
+    padding: 4,
+  },
+  whModalList: {
+    padding: 12,
+    gap: 8,
+  },
+  whModalItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    padding: 12,
+    borderRadius: BorderRadius.sm,
+    borderWidth: 1,
+    borderColor: Colors.outlineVariant,
+    backgroundColor: Colors.surfaceContainerLowest,
+  },
+  whModalItemActive: {
+    borderColor: Colors.primary,
+    backgroundColor: '#F5F7FF',
+  },
+  whModalItemName: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: Colors.onSurface,
+  },
+  whModalItemCode: {
+    fontSize: 11,
+    color: Colors.onSurfaceVariant,
+    marginTop: 2,
+  },
+  whSelectedBadge: {
+    fontSize: 10,
+    fontWeight: 'bold',
+    color: Colors.primary,
+    backgroundColor: '#E0E7FF',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 6,
   },
 });

@@ -9,6 +9,7 @@ import { useNotificationStore } from '../store/notificationStore';
 import { StartupConfigModal } from '../components/StartupConfigModal';
 import { NotificationsModal } from '../components/NotificationsModal';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { Config } from '../config';
 
 export function DashboardScreen() {
   const navigation = useNavigation<any>();
@@ -31,6 +32,72 @@ export function DashboardScreen() {
   }, [activeWarehouseId]);
 
   const modules = [
+
+    {
+      title: 'Manuel Giriş',
+      icon: 'plus-circle' as const,
+      onPress: () => navigation.navigate('StockIncrease'),
+    },
+    {
+      title: 'Manuel Çıkış',
+      icon: 'minus-circle' as const,
+      onPress: () => navigation.navigate('StockDecrease'),
+    },
+    {
+      title: 'Mal Kabul',
+      icon: 'truck-delivery-outline' as const,
+      onPress: () => navigation.navigate('ReceivingStack'),
+    },
+    {
+      title: 'Koli & Palet',
+      icon: 'warehouse' as const,
+      onPress: () => navigation.navigate('PackingList'),
+    },
+    {
+      title: 'Ürün Kontrol',
+      icon: 'magnify' as const,
+      onPress: () => navigation.navigate('ProductCheck'),
+    },
+    {
+      title: 'Stok Düzelt',
+      icon: 'sliders' as const,
+      onPress: () => navigation.navigate('StockAdjust'),
+    },
+    {
+      title: 'Barkod Eşleme',
+      icon: 'link-variant' as const,
+      onPress: () => navigation.navigate('BarcodeLink'),
+    },
+    {
+      title: 'Barkod Basım',
+      icon: 'printer' as const,
+      onPress: () => navigation.navigate('LabelPrint'),
+    },
+    {
+      title: 'Sayım',
+      icon: 'package-variant-closed' as const,
+      onPress: () => navigation.navigate('CycleCount'),
+    },
+    {
+      title: 'Depo Transferi',
+      icon: 'swap-horizontal' as const,
+      onPress: () => navigation.navigate('StockTransfer'),
+    },
+    {
+      title: 'İrsaliye',
+      icon: 'truck-delivery' as const,
+      onPress: () => navigation.navigate('ShippingStack'),
+    },
+    {
+      title: 'Hızlı Kurulum',
+      icon: 'cog-outline' as const,
+      onPress: () => navigation.navigate('QuickSetup'),
+    },
+    {
+      title: 'Raf QR Basım',
+      icon: 'qrcode-edit' as const,
+      onPress: () => navigation.navigate('BinQrCode'),
+    },
     {
       title: 'Raf Sorgulama',
       icon: 'barcode-scan' as const,
@@ -50,66 +117,6 @@ export function DashboardScreen() {
       title: 'Sipariş Toplama',
       icon: 'package-down' as const,
       onPress: () => navigation.navigate('Picking'),
-    },
-    {
-      title: 'Mal Kabul',
-      icon: 'truck-delivery-outline' as const,
-      onPress: () => navigation.navigate('ReceivingStack'),
-    },
-    {
-      title: 'Mal Çıkış',
-      icon: 'minus-circle' as const,
-      onPress: () => navigation.navigate('StockDecrease'),
-    },
-    {
-      title: 'Ürün Kontrol',
-      icon: 'magnify' as const,
-      onPress: () => navigation.navigate('ProductCheck'),
-    },
-    {
-      title: 'Sayım',
-      icon: 'package-variant-closed' as const,
-      onPress: () => navigation.navigate('CycleCount'),
-    },
-    {
-      title: 'Barkod Basım',
-      icon: 'printer' as const,
-      onPress: () => navigation.navigate('LabelPrint'),
-    },
-    {
-      title: 'Depo Transferi',
-      icon: 'swap-horizontal' as const,
-      onPress: () => navigation.navigate('StockTransfer'),
-    },
-    {
-      title: 'Manuel Giriş',
-      icon: 'plus-circle' as const,
-      onPress: () => navigation.navigate('StockIncrease'),
-    },
-    {
-      title: 'Barkod Eşleme',
-      icon: 'link-variant' as const,
-      onPress: () => navigation.navigate('BarcodeLink'),
-    },
-    {
-      title: 'İrsaliye',
-      icon: 'truck-delivery' as const,
-      onPress: () => navigation.navigate('ShippingStack'),
-    },
-    {
-      title: 'Koli & Palet',
-      icon: 'warehouse' as const,
-      onPress: () => navigation.navigate('PackingList'),
-    },
-    {
-      title: 'Hızlı Kurulum',
-      icon: 'cog-outline' as const,
-      onPress: () => navigation.navigate('QuickSetup'),
-    },
-    {
-      title: 'Raf QR Basım',
-      icon: 'qrcode-edit' as const,
-      onPress: () => navigation.navigate('BinQrCode'),
     }
   ];
 
@@ -123,7 +130,10 @@ export function DashboardScreen() {
         <TouchableOpacity
           style={styles.notifButton}
           activeOpacity={0.7}
-          onPress={() => setNotificationsModalVisible(true)}
+          onPress={() => {
+            loadNotifications();
+            setNotificationsModalVisible(true);
+          }}
         >
           <CustomIcon name="bell-outline" size={24} color="#ffffff" />
           {unreadCount > 0 ? (
@@ -136,13 +146,22 @@ export function DashboardScreen() {
         </TouchableOpacity>
 
         <Text style={styles.headerTitle}>BlueHub Depo</Text>
-        <TouchableOpacity
-          style={styles.settingsButton}
-          activeOpacity={0.7}
-          onPress={() => navigation.navigate('Settings')}
-        >
-          <CustomIcon name="cog" size={24} color="#ffffff" />
-        </TouchableOpacity>
+        <View style={styles.headerRightActions}>
+          <TouchableOpacity
+            style={styles.settingsButton}
+            activeOpacity={0.7}
+            onPress={() => navigation.navigate('Help')}
+          >
+            <CustomIcon name="help-circle" size={22} color="#ffffff" />
+          </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.settingsButton}
+            activeOpacity={0.7}
+            onPress={() => navigation.navigate('Settings')}
+          >
+            <CustomIcon name="cog" size={24} color="#ffffff" />
+          </TouchableOpacity>
+        </View>
       </View>
 
       {/* Aktif Yapılandırma Çubuğu */}
@@ -180,6 +199,17 @@ export function DashboardScreen() {
             </TouchableOpacity>
           ))}
         </View>
+
+        <TouchableOpacity
+          style={styles.versionFooter}
+          onPress={() => navigation.navigate('Help')}
+          activeOpacity={0.7}
+        >
+          <CustomIcon name="help-circle-outline" size={14} color={Colors.onSurfaceVariant} />
+          <Text style={styles.versionFooterText}>
+            {Config.APP_NAME} • {Config.APP_VERSION_DISPLAY}  |  Yardım & Bağlantı Testi
+          </Text>
+        </TouchableOpacity>
       </ScrollView>
 
       <StartupConfigModal
@@ -248,10 +278,33 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   settingsButton: {
-    width: 40,
+    width: 38,
     height: 40,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  headerRightActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  versionFooter: {
+    marginTop: Spacing.lg,
+    marginBottom: Spacing.sm,
+    paddingVertical: Spacing.sm,
+    paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.md,
+    backgroundColor: Colors.surface,
+    borderWidth: 1,
+    borderColor: Colors.outlineVariant,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  versionFooterText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: Colors.onSurfaceVariant,
   },
   warehouseBar: {
     flexDirection: 'row',

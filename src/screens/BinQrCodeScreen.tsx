@@ -407,7 +407,7 @@ export function BinQrCodeScreen() {
                   key={p.id}
                   style={styles.printerItem}
                   onPress={() => {
-                    setActivePrinter(p.id, p.name);
+                    setActivePrinter(p.id, p.name, p.ipAddress, p.port);
                     setShowPrinterModal(false);
                   }}
                 >

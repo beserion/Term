@@ -24,6 +24,7 @@ import {
   releasePackingOrder,
 } from '../services/packing';
 import { useUIStore } from '../store/uiStore';
+import { useSettingsStore } from '../store/settingsStore';
 import { useOperatorStore, WarehouseOperator } from '../store/operatorStore';
 import { OperatorBadge } from '../components/OperatorBadge';
 import { OperatorSelectModal } from '../components/OperatorSelectModal';
@@ -40,6 +41,7 @@ export function PackingListScreen() {
   const [loading, setLoading] = useState(true);
   const debouncedSearch = useDebounce(search);
   const showToast = useUIStore((s) => s.showToast);
+  const activeWarehouseName = useSettingsStore((s) => s.activeWarehouseName);
 
   const { activeOperator, loadOperators } = useOperatorStore();
   const [activeTab, setActiveTab] = useState<FilterTab>('myTasks');
@@ -239,6 +241,11 @@ export function PackingListScreen() {
 
   // Filtrelenmiş Liste
   const filteredOrders = useMemo(() => {
+    // Arama yapılıyorsa tab kısıtlamasına takılmadan tüm arama sonuçlarını göster
+    if (debouncedSearch && debouncedSearch.trim().length > 0) {
+      return orders;
+    }
+
     if (filterOperator) {
       return orders.filter(
         (o) =>
@@ -263,12 +270,19 @@ export function PackingListScreen() {
     }
 
     return orders;
-  }, [orders, activeTab, filterOperator, activeOperator]);
+  }, [orders, activeTab, filterOperator, activeOperator, debouncedSearch]);
 
   const renderPackingOrderCard = ({ item }: { item: PackingOrder }) => {
     const isDone = !!item.isPackingCompleted || (item.packedRatio !== undefined && item.packedRatio >= 100);
     const hasProgress = !isDone && (item.packedRatio || 0) > 0;
-    const isReceiptDone = item.isReceiptCompleted !== false;
+    const isWarehouseOnly = Boolean(
+      item.isWarehouseOnlyOrder ||
+        item.hasExternalSuppliers === false ||
+        ((!item.supplierNames || item.supplierNames.length === 0) &&
+          item.isReceiptCompleted !== false &&
+          item.warehouseName)
+    );
+    const isReceiptDone = isWarehouseOnly || item.isReceiptCompleted !== false;
 
     const isAssigned = !!item.assignedOperatorId || !!item.assignedOperatorName;
     const isAssignedToMe =
@@ -280,6 +294,8 @@ export function PackingListScreen() {
     const isAssignedOther = isAssigned && !isAssignedToMe;
     const orderId = item.orderId || item.id;
     const isBusy = actionInProgressOrderId === orderId;
+    const resolvedReqId = item.requestId !== undefined ? item.requestId : (item.orderId && item.id === item.orderId ? 0 : item.id);
+    const displayWarehouse = item.warehouseName || activeWarehouseName || 'Merkez Depo';
 
     return (
       <TouchableOpacity
@@ -290,18 +306,35 @@ export function PackingListScreen() {
           isAssignedToMe && { borderColor: '#10B981', borderLeftWidth: 4 },
         ]}
         activeOpacity={0.7}
-        onPress={() =>
+        onPress={() => {
+          if (isWarehouseOnly) {
+            navigation.navigate('PackingBoard', {
+              requestId: resolvedReqId,
+              orderId: orderId,
+              documentNo: item.documentNo,
+              partnerName: item.partnerName,
+              rfqNo: item.rfqNo,
+              vesselName: item.vesselName,
+              supplierName: displayWarehouse,
+              isWarehouseOrder: true,
+              isReceiptCompleted: true,
+              isPackingCompleted: isDone,
+              poNumbers: item.poNumbers,
+            });
+            return;
+          }
           navigation.navigate('PackingSuppliers', {
-            requestId: item.id,
-            orderId: item.orderId || item.id,
+            requestId: resolvedReqId,
+            orderId: orderId,
             documentNo: item.documentNo,
             partnerName: item.partnerName,
             rfqNo: item.rfqNo,
             vesselName: item.vesselName,
             productCount: item.productCount,
             isReceiptCompleted: isReceiptDone,
-          })
-        }
+            poNumbers: item.poNumbers,
+          });
+        }}
       >
         <View style={styles.cardHeader}>
           <View style={styles.docInfo}>
@@ -432,8 +465,16 @@ export function PackingListScreen() {
             </Text>
           </View>
 
-          {/* Alt Tedarikçi Firmalar (Varsa) */}
-          {item.supplierNames && item.supplierNames.length > 0 ? (
+          {/* Depo Çıkış / Alt Tedarikçi Bilgisi */}
+          {isWarehouseOnly ? (
+            <View style={styles.detailRow}>
+              <CustomIcon name="warehouse" size={16} color="#0F766E" />
+              <Text style={[styles.supplierNamesText, { color: '#0F766E' }]} numberOfLines={1}>
+                <Text style={styles.boldLabel}>Depo Çıkışı: </Text>
+                {displayWarehouse}
+              </Text>
+            </View>
+          ) : item.supplierNames && item.supplierNames.length > 0 ? (
             <View style={styles.detailRow}>
               <CustomIcon name="storefront-outline" size={16} color={Colors.primary} />
               <Text style={styles.supplierNamesText} numberOfLines={1}>
@@ -456,7 +497,7 @@ export function PackingListScreen() {
 
             <View style={styles.actionLink}>
               <Text style={[styles.actionText, isDone && { color: '#047857' }]}>
-                {isDone ? 'İncele' : 'Tedarikçiler'}
+                {isDone ? 'İncele' : isWarehouseOnly ? 'Koli & Paletle' : 'Tedarikçiler'}
               </Text>
               <CustomIcon
                 name="chevron-right"

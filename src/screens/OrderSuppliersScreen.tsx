@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { View, FlatList, StyleSheet, RefreshControl, Text, TouchableOpacity, ActivityIndicator } from 'react-native';
-import { useRoute, useNavigation } from '@react-navigation/native';
+import { useRoute, useNavigation, useFocusEffect } from '@react-navigation/native';
 import { CustomIcon } from '../components/CustomIcon';
 import { TopAppBar } from '../components/TopAppBar';
 import { Colors, Typography, Spacing, BorderRadius, Shadow } from '../theme';
@@ -12,7 +12,7 @@ import { EmptyState } from '../components/Toast';
 export function OrderSuppliersScreen() {
   const route = useRoute<any>();
   const navigation = useNavigation<any>();
-  const { orderId, documentNo, partnerName, rfqNo, vesselName } = route.params || {};
+  const { orderId, documentNo, partnerId, partnerName, rfqNo, vesselName, poNumbers } = route.params || {};
 
   const [suppliers, setSuppliers] = useState<OrderSupplier[]>([]);
   const [loading, setLoading] = useState(true);
@@ -22,17 +22,43 @@ export function OrderSuppliersScreen() {
   const fetchSuppliers = useCallback(async () => {
     try {
       setLoading(true);
-      const data = await getOrderSuppliers(orderId);
-      // Mal kabul ekranında Gemini firması gelmemeli, sadece diğer tedarikçiler gelmeli
-      const filtered = (data || []).filter((s) => !isWarehouseSupplier(s.partnerName));
-      setSuppliers(filtered);
+      const data = await getOrderSuppliers(orderId, rfqNo, partnerName, partnerId);
+      // KULLANICI KURALI:
+      // 1. Şirketin kendi deposundan / iç carisinden çıkacak ürünler mal kabul tedarikçilerinde KESİNLİKLE gözükmeyecek!
+      // 2. Müşteri (Cari) bilgisi tedarikçi listesinde KESİNLİKLE gözükmeyecek!
+      // 3. ORD- ile başlayan satış siparişleri tedarikçi değildir!
+      const normCust = (partnerName || '').replace(/\.+$/, '').trim().toLowerCase();
+      const validSuppliers = (data || []).filter((s) => {
+        if (isWarehouseSupplier(s.partnerName, undefined, s.warehouseId, s.isWarehouseSupplier, s.partnerId)) {
+          return false;
+        }
+        if (partnerId && Number(partnerId) > 0 && s.partnerId === Number(partnerId)) {
+          return false;
+        }
+        const sName = (s.partnerName || '').trim().toLowerCase();
+        if (normCust.length >= 4 && sName && (sName === normCust || sName.includes(normCust) || normCust.includes(sName))) {
+          return false;
+        }
+        const oNo = String(s.orderNo || '').trim().toUpperCase();
+        if (oNo.startsWith('ORD-') || oNo.startsWith('ORD/') || oNo.startsWith('SO-') || oNo.startsWith('SO/')) {
+          return false;
+        }
+        return true;
+      });
+      setSuppliers(validSuppliers);
     } catch (error: any) {
       showToast({ message: error?.message || 'Tedarikçi listesi yüklenemedi', type: 'error' });
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [orderId]);
+  }, [orderId, rfqNo, partnerId, partnerName]);
+
+  useFocusEffect(
+    useCallback(() => {
+      fetchSuppliers();
+    }, [fetchSuppliers])
+  );
 
   useEffect(() => {
     fetchSuppliers();
@@ -53,13 +79,14 @@ export function OrderSuppliersScreen() {
         ]}
         onPress={() =>
           navigation.navigate('OrderDetail', {
-            orderId,
+            orderId: item.orderId || orderId,
             supplierId: item.partnerId,
             supplierName: item.partnerName,
-            documentNo,
+            documentNo: item.orderNo || documentNo,
             partnerName,
             rfqNo,
             vesselName,
+            poNumbers: item.orderNo ? [item.orderNo] : poNumbers,
           })
         }
         activeOpacity={0.7}
@@ -89,7 +116,13 @@ export function OrderSuppliersScreen() {
                 </View>
               ) : null}
             </View>
-            
+
+            {item.orderNo ? (
+              <View style={{ backgroundColor: '#EEF2FF', paddingHorizontal: 6, paddingVertical: 2, borderRadius: 6, alignSelf: 'flex-start', marginTop: 2, marginBottom: 2 }}>
+                <Text style={{ fontSize: 11, fontWeight: '700', color: '#4F46E5' }}>{item.orderNo}</Text>
+              </View>
+            ) : null}
+
             {/* Kaç ürün alınacak bilgisi */}
             <View style={styles.itemCountBadge}>
               <CustomIcon
@@ -154,12 +187,12 @@ export function OrderSuppliersScreen() {
         ) : null}
         {vesselName ? (
           <Text style={styles.summaryVessel} numberOfLines={1}>
-            <CustomIcon name="ship" size={14} color={Colors.primary} /> Gemi: <Text style={{ fontWeight: '600', color: Colors.onSurface }}>{vesselName}</Text>
+            <CustomIcon name="ship" size={18} color="#0D9488" /> {vesselName}
           </Text>
         ) : null}
         {rfqNo ? (
           <Text style={styles.summaryRfq}>
-            Teklif / RFQ: <Text style={{ fontWeight: '600', color: Colors.onSurface }}>{rfqNo}</Text>
+            <CustomIcon name="file-document-outline" size={18} color={Colors.primary} /> {rfqNo}
           </Text>
         ) : null}
         <Text style={styles.instructionText}>
@@ -180,7 +213,7 @@ export function OrderSuppliersScreen() {
         <FlatList
           data={suppliers}
           renderItem={renderSupplierCard}
-          keyExtractor={(item) => String(item.partnerId)}
+          keyExtractor={(item, idx) => `${item.orderId || 0}_${item.partnerId || idx}`}
           contentContainerStyle={styles.listContent}
           ItemSeparatorComponent={() => <View style={styles.separator} />}
           showsVerticalScrollIndicator={false}
@@ -193,11 +226,40 @@ export function OrderSuppliersScreen() {
             />
           }
           ListEmptyComponent={
-            <EmptyState
-              icon="storefront"
-              title="Tedarikçi Bulunamadı"
-              subtitle="Bu siparişe bağlı aktif bir tedarikçi kaydı bulunmuyor."
-            />
+            <View style={{ alignItems: 'center', padding: Spacing.lg }}>
+              <EmptyState
+                icon="package-variant-closed"
+                title="Depo Çıkışlı Sipariş"
+                subtitle="Bu siparişte dış tedarikçi mal kabul kalemi bulunmuyor. Ürünleri doğrudan Koli & Paletleme ekranında hazırlayabilirsiniz."
+              />
+              <TouchableOpacity
+                style={{
+                  marginTop: Spacing.md,
+                  backgroundColor: Colors.primary,
+                  paddingHorizontal: 20,
+                  paddingVertical: 12,
+                  borderRadius: BorderRadius.md,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                }}
+                onPress={() =>
+                  (navigation.getParent() || navigation).navigate('PackingBoard', {
+                    requestId: 0,
+                    orderId,
+                    documentNo,
+                    partnerName,
+                    rfqNo,
+                    vesselName,
+                    isWarehouseOrder: true,
+                    isReceiptCompleted: true,
+                  })
+                }
+              >
+                <CustomIcon name="package-variant-closed" size={18} color="#FFF" />
+                <Text style={{ color: '#FFF', fontWeight: 'bold' }}>Koli & Paletlemeye Aç</Text>
+              </TouchableOpacity>
+            </View>
           }
         />
       )}

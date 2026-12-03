@@ -1,6 +1,7 @@
 import { useEffect, useRef, useCallback } from 'react';
 import { DeviceEventEmitter, NativeEventEmitter, Platform } from 'react-native';
 import { FeedbackService } from '../services/feedback';
+import { cleanScanInput } from '../utils/searchHelper';
 
 /**
  * Zebra DataWedge Barkod Hook'u
@@ -42,7 +43,7 @@ export function useBarcode(
       'datawedge_broadcast_intent',
       (intent: any) => {
         if (intent && intent['com.symbol.datawedge.data_string']) {
-          const barcode = intent['com.symbol.datawedge.data_string'].trim();
+          const barcode = cleanScanInput(intent['com.symbol.datawedge.data_string']);
           if (barcode) {
             lastBarcodeRef.current = barcode;
             FeedbackService.playLightImpact();
@@ -93,9 +94,10 @@ export function useKeyboardBarcode(
 
     if (char === '\n' || char === '\r') {
       // Enter → barkod tamamlandı
-      if (bufferRef.current.length >= minLength) {
+      const cleanData = cleanScanInput(bufferRef.current);
+      if (cleanData.length >= minLength) {
         FeedbackService.playLightImpact();
-        onScanRef.current(bufferRef.current);
+        onScanRef.current(cleanData);
       }
       bufferRef.current = '';
       return;

@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   View,
   Text,
@@ -22,15 +22,30 @@ import { useSettingsStore } from '../store/settingsStore';
 import { Modal } from 'react-native';
 import { FeedbackService } from '../services/feedback';
 import { sendCpclToPrinter, executePrintJob } from '../services/printHelper';
-import { flexMatch, normalizeText } from '../utils/searchHelper';
+import {
+  flexMatch,
+  normalizeText,
+  findStockByScanPriority,
+  getStockMatchPriorityScore,
+} from '../utils/searchHelper';
 import { CameraScannerModal } from '../components/CameraScannerModal';
+import { ThermalLabelPreview } from '../components/ThermalLabelPreview';
 
 
 
 export function LabelPrintScreen() {
   const navigation = useNavigation<any>();
   const showToast = useUIStore((s) => s.showToast);
-  const { activePrinterId, activePrinterName, activePrinterIp, activePrinterPort, setActivePrinter } = useSettingsStore();
+  const {
+    activeWarehouseId,
+    activePrinterId,
+    activePrinterName,
+    activePrinterIp,
+    activePrinterPort,
+    setActivePrinter,
+    showLabelPreview,
+    setShowLabelPreview,
+  } = useSettingsStore();
 
   const [barcode, setBarcode] = useState('');
   const [manualBarcode, setManualBarcode] = useState('');
@@ -108,17 +123,11 @@ export function LabelPrintScreen() {
     setLoading(true);
     setBarcode(scannedBarcode);
 
-    // 1. Önce lokal stocks listesinden barkod veya kod tam eşleşmesi arayalım (normalize edilmiş olarak)
-    const normalizedScanned = normalizeText(scannedBarcode);
-    const matchedLocal = stocks.find(
-      s => (s.barCode && normalizeText(s.barCode) === normalizedScanned) || 
-           (s.qrCode && normalizeText(s.qrCode) === normalizedScanned) ||
-           (s.stockCode && normalizeText(s.stockCode) === normalizedScanned)
-    );
-
-    if (matchedLocal) {
-      setProduct(matchedLocal);
-      showToast({ message: 'Ürün bulundu: ' + matchedLocal.stockName, type: 'success' });
+    // 1. Katı öncelik sırası: BarCode -> QrCode -> IMPACode -> StockCode -> Ürün Adı
+    const localExact = findStockByScanPriority(stocks, scannedBarcode, { allowPartial: false });
+    if (localExact && localExact.priority <= 2) {
+      setProduct(localExact.item);
+      showToast({ message: 'Ürün bulundu: ' + localExact.item.stockName, type: 'success' });
       FeedbackService.playSuccess();
       setLoading(false);
       if (autoPrint) {
@@ -130,36 +139,48 @@ export function LabelPrintScreen() {
     try {
       const data = await getStockByBarcode(scannedBarcode);
       if (data && data.id && data.id !== 0) {
-        setProduct(data);
-        showToast({ message: 'Ürün bulundu: ' + data.stockName, type: 'success' });
+        const chosen =
+          localExact && localExact.priority < getStockMatchPriorityScore(data, scannedBarcode)
+            ? localExact.item
+            : data;
+        setProduct(chosen);
+        showToast({ message: 'Ürün bulundu: ' + chosen.stockName, type: 'success' });
         FeedbackService.playSuccess();
 
-        // Eğer otomatik yazdırma aktifse hemen yazdır
         if (autoPrint) {
           await triggerPrint(scannedBarcode);
         }
-      } else {
-        // Ürün bulunamadı, Hızlı Kurulum sayfasındaki gibi barkod bulunamadığında arama modalını aç
-        setProduct(null);
-        setSearchQuery(scannedBarcode);
-        setShowSearchModal(true);
-        showToast({
-          message: 'Ürün bulunamadı, eşleştirmek için arama yapın.',
-          type: 'info',
-        });
-        FeedbackService.playError();
+        return;
       }
-    } catch (err) {
+    } catch {
+      // yerel eşleşme yedeğine geç
+    } finally {
+      setLoading(false);
+    }
+
+    const fallbackMatch =
+      localExact ||
+      findStockByScanPriority(stocks, scannedBarcode, {
+        allowPartial: true,
+        requireUniquePartial: true,
+      });
+
+    if (fallbackMatch) {
+      setProduct(fallbackMatch.item);
+      showToast({ message: 'Ürün bulundu: ' + fallbackMatch.item.stockName, type: 'success' });
+      FeedbackService.playSuccess();
+      if (autoPrint) {
+        await triggerPrint(scannedBarcode);
+      }
+    } else {
       setProduct(null);
       setSearchQuery(scannedBarcode);
       setShowSearchModal(true);
       showToast({
-        message: 'Ürün bulunamadı, listeden seçebilirsiniz.',
-        type: 'error',
+        message: 'Ürün bulunamadı, eşleştirmek için arama yapın.',
+        type: 'info',
       });
       FeedbackService.playError();
-    } finally {
-      setLoading(false);
     }
   };
 
@@ -225,6 +246,7 @@ export function LabelPrintScreen() {
         printerIp: activePrinterIp,
         printerPort: activePrinterPort,
         barcode: barcodeToPrint,
+        stockCode: product?.stockCode,
         title: product?.stockName || 'BLUEHUB ETİKET',
         quantity: quantity,
       });
@@ -278,7 +300,7 @@ export function LabelPrintScreen() {
               autoFocus={true}
               showSoftInputOnFocus={true}
             />
-            <TouchableOpacity 
+            <TouchableOpacity
               style={styles.keyboardToggleBtn}
               onPress={() => {
                 setShowSoftKeyboard(prev => !prev);
@@ -286,10 +308,10 @@ export function LabelPrintScreen() {
               }}
               activeOpacity={0.7}
             >
-              <CustomIcon 
-                name={showSoftKeyboard ? "keyboard" : "keyboard-outline"} 
-                size={22} 
-                color={showSoftKeyboard ? Colors.primary : Colors.outline} 
+              <CustomIcon
+                name={showSoftKeyboard ? "keyboard" : "keyboard-outline"}
+                size={22}
+                color={showSoftKeyboard ? Colors.primary : Colors.outline}
               />
             </TouchableOpacity>
           </View>
@@ -367,6 +389,82 @@ export function LabelPrintScreen() {
           </View>
         )}
 
+        {/* Canlı Termal Etiket Önizleme Kartı (Ayarlardan Parametrik Açılır/Kapanır) */}
+        <View style={styles.previewSectionHeader}>
+          <View style={styles.previewSectionTitleRow}>
+            <CustomIcon name="barcode-scan" size={16} color={Colors.primary} />
+            <Text style={styles.previewSectionTitle}>Etiket Baskı Önizlemesi</Text>
+            <View style={styles.parametricBadge}>
+              <Text style={styles.parametricBadgeText}>70×40mm CPCL</Text>
+            </View>
+          </View>
+
+          <TouchableOpacity
+            style={styles.previewToggleBtn}
+            onPress={() => {
+              const nextVal = !showLabelPreview;
+              setShowLabelPreview(nextVal);
+              showToast({
+                message: nextVal ? 'Baskı önizlemesi açıldı.' : 'Baskı önizlemesi gizlendi.',
+                type: 'info',
+              });
+            }}
+            activeOpacity={0.7}
+          >
+            <CustomIcon
+              name={showLabelPreview ? 'eye-off-outline' : 'eye-outline'}
+              size={15}
+              color={showLabelPreview ? Colors.outline : Colors.primary}
+            />
+            <Text style={[styles.previewToggleBtnText, !showLabelPreview && { color: Colors.primary, fontWeight: '700' }]}>
+              {showLabelPreview ? 'Gizle' : 'Göster'}
+            </Text>
+          </TouchableOpacity>
+        </View>
+
+        {showLabelPreview && (
+          product ? (
+            <ThermalLabelPreview
+              stockCode={product.stockCode || 'STK-000000'}
+              stockName={product.stockName || 'İsimsiz Ürün'}
+              stockNameTr={product.stockNameTr}
+              description={product.description || product.remarks}
+              impaCode={product.impaCode}
+              shelfAddress={product.shelfAddress || 'Tanımsız'}
+              barcode={barcode || product.barCode || product.stockCode || '000000'}
+              qrPayload={product.barCode || barcode || `${product.stockCode}-${product.shelfAddress || ''}`}
+              printerName={activePrinterName || undefined}
+              printerIp={activePrinterIp || undefined}
+              printerPort={activePrinterPort || undefined}
+              onPrint={() => triggerPrint(barcode || product.barCode || product.stockCode || '')}
+            />
+          ) : barcode ? (
+            <ThermalLabelPreview
+              stockCode={barcode}
+              stockName="Bilinmeyen Ürün"
+              shelfAddress="Tanımsız"
+              barcode={barcode}
+              qrPayload={barcode}
+              printerName={activePrinterName || undefined}
+              printerIp={activePrinterIp || undefined}
+              printerPort={activePrinterPort || undefined}
+              onPrint={() => triggerPrint(barcode)}
+            />
+          ) : (
+            <ThermalLabelPreview
+              stockCode="STK-ÖRNEK"
+              stockName="Etiket Baskı Şablonu (Barkod Okutun)"
+              stockNameTr="70x40mm Termal Çıktı Önizleme"
+              shelfAddress="RAF-01-A"
+              barcode="8690000000000"
+              qrPayload="BLUEHUB-WMS-PREVIEW"
+              printerName={activePrinterName || undefined}
+              printerIp={activePrinterIp || undefined}
+              printerPort={activePrinterPort || undefined}
+            />
+          )
+        )}
+
         {/* Yazdırma Seçenekleri ve Adet Ayarı */}
         <View style={styles.card}>
           <Text style={styles.cardTitle}>Yazdırma Ayarları</Text>
@@ -382,7 +480,7 @@ export function LabelPrintScreen() {
               >
                 <CustomIcon name="minus" size={20} color={Colors.primary} />
               </TouchableOpacity>
-              <TouchableOpacity 
+              <TouchableOpacity
                 onPress={() => setNumpadVisible(true)}
                 activeOpacity={0.7}
                 style={styles.quantityValueTouchable}
@@ -397,6 +495,24 @@ export function LabelPrintScreen() {
                 <CustomIcon name="plus" size={20} color={Colors.primary} />
               </TouchableOpacity>
             </View>
+          </View>
+
+          <View style={styles.separator} />
+
+          {/* Etiket Önizleme Switch'i (Parametrik Kontrol) */}
+          <View style={styles.settingRow}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.settingTitle}>Etiket Önizleme</Text>
+              <Text style={styles.settingDesc}>
+                Termal baskı etiketinin canlı önizlemesini ekranda gösterir.
+              </Text>
+            </View>
+            <Switch
+              value={showLabelPreview}
+              onValueChange={setShowLabelPreview}
+              trackColor={{ false: Colors.surfaceVariant, true: Colors.primaryFixedDim }}
+              thumbColor={showLabelPreview ? Colors.primary : Colors.outline}
+            />
           </View>
 
           <View style={styles.separator} />
@@ -427,7 +543,7 @@ export function LabelPrintScreen() {
                 Etiketlerin gönderileceği aktif yazıcı.
               </Text>
             </View>
-            <TouchableOpacity 
+            <TouchableOpacity
               style={styles.printerSelectorBtn}
               onPress={() => setShowPrinterModal(true)}
               activeOpacity={0.7}
@@ -487,10 +603,10 @@ export function LabelPrintScreen() {
       />
 
       {/* Yazıcı Seçim Modalı (Bottom Sheet) */}
-      <Modal 
-        visible={showPrinterModal} 
-        transparent 
-        animationType="slide" 
+      <Modal
+        visible={showPrinterModal}
+        transparent
+        animationType="slide"
         onRequestClose={() => setShowPrinterModal(false)}
       >
         <View style={styles.pickerOverlay}>
@@ -570,7 +686,7 @@ export function LabelPrintScreen() {
               <TouchableOpacity
                 onPress={() => {
                   setShowSearchModal(false);
-                  navigation.navigate('StockAddEdit');
+                  navigation.navigate('StockAddEdit', { warehouseId: activeWarehouseId || undefined });
                 }}
                 style={styles.modalAddHeaderBtn}
               >
@@ -637,7 +753,7 @@ export function LabelPrintScreen() {
                   style={styles.modalAddButton}
                   onPress={() => {
                     setShowSearchModal(false);
-                    navigation.navigate('StockAddEdit');
+                    navigation.navigate('StockAddEdit', { warehouseId: activeWarehouseId || undefined });
                   }}
                 >
                   <CustomIcon name="plus" size={16} color={Colors.onPrimaryContainer || '#21005d'} />
@@ -1084,5 +1200,52 @@ const styles = StyleSheet.create({
     borderRadius: 18,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  previewSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: Spacing.md,
+    marginBottom: Spacing.xs,
+    paddingHorizontal: 2,
+  },
+  previewSectionTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.xs,
+  },
+  previewSectionTitle: {
+    ...Typography.titleSm,
+    fontSize: 13,
+    fontWeight: '700',
+    color: Colors.onSurface,
+  },
+  parametricBadge: {
+    backgroundColor: '#EEF2FF',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: BorderRadius.xs,
+    borderWidth: 1,
+    borderColor: '#C7D2FE',
+    marginLeft: 4,
+  },
+  parametricBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+    color: '#4338CA',
+  },
+  previewToggleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: Colors.surfaceVariant,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    borderRadius: BorderRadius.sm,
+  },
+  previewToggleBtnText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: Colors.onSurfaceVariant,
   },
 });

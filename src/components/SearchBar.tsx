@@ -1,5 +1,5 @@
 import React from 'react';
-import { View, TextInput, StyleSheet } from 'react-native';
+import { View, TextInput, StyleSheet, TextStyle, ViewStyle } from 'react-native';
 import { CustomIcon } from './CustomIcon';
 import { Colors, Typography, Spacing, BorderRadius, Shadow } from '../theme';
 
@@ -7,23 +7,27 @@ interface SearchBarProps {
   value: string;
   onChangeText: (text: string) => void;
   placeholder?: string;
+  style?: ViewStyle;
+  inputStyle?: TextStyle;
 }
 
 export function SearchBar({
   value,
   onChangeText,
   placeholder = 'Ara...',
+  style,
+  inputStyle,
 }: SearchBarProps) {
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, style]}>
       <CustomIcon
         name="magnify"
-        size={22}
+        size={20}
         color={Colors.onSurfaceVariant}
         style={styles.icon}
       />
       <TextInput
-        style={styles.input}
+        style={[styles.input, inputStyle]}
         value={value}
         onChangeText={onChangeText}
         placeholder={placeholder}
@@ -44,8 +48,8 @@ const styles = StyleSheet.create({
     borderRadius: BorderRadius.md,
     borderWidth: 1,
     borderColor: Colors.surfaceContainerHighest,
-    height: Spacing.touchTargetMin,
-    paddingHorizontal: Spacing.lg,
+    height: 42,
+    paddingHorizontal: Spacing.md,
     ...Shadow.card,
   },
   icon: {
@@ -53,7 +57,8 @@ const styles = StyleSheet.create({
   },
   input: {
     flex: 1,
-    ...Typography.bodyLg,
+    ...Typography.bodyMd,
+    fontSize: 13,
     color: Colors.onSurface,
     padding: 0,
     height: '100%',

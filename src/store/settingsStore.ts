@@ -14,6 +14,8 @@ interface SettingsState {
   setActivePrinter: (id: number | null, name: string | null, ipAddress?: string | null, port?: number | null) => void;
   setCustomPrinterIpPort: (ipAddress: string, port: number) => void;
   clearActivePrinter: () => void;
+  showLabelPreview: boolean;
+  setShowLabelPreview: (show: boolean) => void;
 }
 
 export const useSettingsStore = create<SettingsState>()(
@@ -28,12 +30,12 @@ export const useSettingsStore = create<SettingsState>()(
       activePrinterIp: null,
       activePrinterPort: null,
       setActivePrinter: (id, name, ipAddress = null, port = null) =>
-        set({
+        set((state) => ({
           activePrinterId: id,
           activePrinterName: name,
-          activePrinterIp: ipAddress,
-          activePrinterPort: port,
-        }),
+          activePrinterIp: ipAddress ?? (id === state.activePrinterId ? state.activePrinterIp : null),
+          activePrinterPort: port ?? (id === state.activePrinterId ? state.activePrinterPort : (state.activePrinterPort || 6101)),
+        })),
       setCustomPrinterIpPort: (ipAddress, port) =>
         set((state) => ({
           activePrinterIp: ipAddress,
@@ -46,10 +48,17 @@ export const useSettingsStore = create<SettingsState>()(
           activePrinterIp: null,
           activePrinterPort: null,
         }),
+      showLabelPreview: true,
+      setShowLabelPreview: (show: boolean) => set({ showLabelPreview: show }),
     }),
     {
       name: 'terminal-settings',
       storage: createJSONStorage(() => AsyncStorage),
+      merge: (persistedState: any, currentState: SettingsState) => ({
+        ...currentState,
+        ...(persistedState as any),
+        showLabelPreview: (persistedState as any)?.showLabelPreview !== false,
+      }),
     }
   )
 );

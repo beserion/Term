@@ -12,7 +12,9 @@ import { QuickSetupScreen } from '../screens/QuickSetupScreen';
 import { ReceivingStack } from './ReceivingStack';
 import { ShippingStack } from './ShippingStack';
 import { SettingsScreen } from '../screens/SettingsScreen';
+import { HelpScreen } from '../screens/HelpScreen';
 import { StockAddEditScreen } from '../screens/StockAddEditScreen';
+import { StockAdjustScreen } from '../screens/StockAdjustScreen';
 
 import { PackingListScreen } from '../screens/PackingListScreen';
 import { PackingSuppliersScreen } from '../screens/PackingSuppliersScreen';
@@ -43,7 +45,9 @@ export function InventoryStack() {
       <Stack.Screen name="ReceivingStack" component={ReceivingStack} />
       <Stack.Screen name="ShippingStack" component={ShippingStack} />
       <Stack.Screen name="Settings" component={SettingsScreen} />
+      <Stack.Screen name="Help" component={HelpScreen} />
       <Stack.Screen name="StockAddEdit" component={StockAddEditScreen} />
+      <Stack.Screen name="StockAdjust" component={StockAdjustScreen} />
       <Stack.Screen name="BinQuery" component={BinQueryScreen} />
       <Stack.Screen name="BinTransfer" component={BinTransferScreen} />
       <Stack.Screen name="Putaway" component={PutawayScreen} />

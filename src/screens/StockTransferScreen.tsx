@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, Modal, FlatList } from 'react-native';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import { CustomIcon } from '../components/CustomIcon';
@@ -13,7 +13,12 @@ import { ScalePressable } from '../components/ScalePressable';
 import { WarehouseSelectModal } from '../components/WarehouseSelectModal';
 import { CameraScannerModal } from '../components/CameraScannerModal';
 import { Numpad } from '../components/Numpad';
-import { flexMatch, normalizeText } from '../utils/searchHelper';
+import {
+  flexMatch,
+  normalizeText,
+  findStockByScanPriority,
+  getStockMatchPriorityScore,
+} from '../utils/searchHelper';
 
 export function StockTransferScreen() {
   const navigation = useNavigation<any>();
@@ -74,16 +79,10 @@ export function StockTransferScreen() {
   const handleScan = async (scannedBarcode: string) => {
     if (!scannedBarcode || scannedBarcode.trim() === '') return;
 
-    // 1. Önce lokal stocks listesinden barkod veya kod tam eşleşmesi arayalım (normalize edilmiş olarak)
-    const normalizedScanned = normalizeText(scannedBarcode);
-    const matchedLocal = stocks.find(
-      s => (s.barCode && normalizeText(s.barCode) === normalizedScanned) || 
-           (s.qrCode && normalizeText(s.qrCode) === normalizedScanned) ||
-           (s.stockCode && normalizeText(s.stockCode) === normalizedScanned)
-    );
-
-    if (matchedLocal) {
-      setProduct(matchedLocal);
+    // 1. Katı öncelik sırası: BarCode -> QrCode -> IMPACode -> StockCode -> Ürün Adı
+    const localExact = findStockByScanPriority(stocks, scannedBarcode, { allowPartial: false });
+    if (localExact && localExact.priority <= 2) {
+      setProduct(localExact.item);
       FeedbackService.playSuccess();
       return;
     }
@@ -91,20 +90,33 @@ export function StockTransferScreen() {
     try {
       const data = await getStockByBarcode(scannedBarcode);
       if (data && data.id && data.id !== 0) {
-        setProduct(data);
+        if (localExact && localExact.priority < getStockMatchPriorityScore(data, scannedBarcode)) {
+          setProduct(localExact.item);
+        } else {
+          setProduct(data);
+        }
         FeedbackService.playSuccess();
-      } else {
-        setProduct(null);
-        setSearchQuery(scannedBarcode);
-        setShowSearchModal(true);
-        showToast({ message: 'Barkod bulunamadı. Eşleştirmek için arayın.', type: 'info' });
-        FeedbackService.playError();
+        return;
       }
     } catch {
+      // yerel eşleşme yedeğine geç
+    }
+
+    const fallbackMatch =
+      localExact ||
+      findStockByScanPriority(stocks, scannedBarcode, {
+        allowPartial: true,
+        requireUniquePartial: true,
+      });
+
+    if (fallbackMatch) {
+      setProduct(fallbackMatch.item);
+      FeedbackService.playSuccess();
+    } else {
       setProduct(null);
       setSearchQuery(scannedBarcode);
       setShowSearchModal(true);
-      showToast({ message: 'Barkod bulunamadı. Listeden seçebilirsiniz.', type: 'error' });
+      showToast({ message: 'Barkod bulunamadı. Eşleştirmek için arayın.', type: 'info' });
       FeedbackService.playError();
     }
   };
@@ -408,7 +420,7 @@ export function StockTransferScreen() {
               <TouchableOpacity
                 onPress={() => {
                   setShowSearchModal(false);
-                  navigation.navigate('StockAddEdit');
+                  navigation.navigate('StockAddEdit', { warehouseId: activeWarehouseId || undefined });
                 }}
                 style={styles.modalAddHeaderBtn}
               >
@@ -475,7 +487,7 @@ export function StockTransferScreen() {
                   style={styles.modalAddButton}
                   onPress={() => {
                     setShowSearchModal(false);
-                    navigation.navigate('StockAddEdit');
+                    navigation.navigate('StockAddEdit', { warehouseId: activeWarehouseId || undefined });
                   }}
                 >
                   <CustomIcon name="plus" size={16} color={Colors.onPrimaryContainer || '#21005d'} />

@@ -31,7 +31,9 @@ import { getStockByBarcode, getStocks, getShelfAddressForCode, getStockDetailsFo
 import {
   getPackingBoardData,
   createBox,
+  deleteBox,
   createPallet,
+  deletePallet,
   assignItemToBoxOrPallet,
   assignBoxToPallet,
   unassignBoxFromPallet,
@@ -56,6 +58,7 @@ import { OperatorBadge } from '../components/OperatorBadge';
 import { useOperatorStore } from '../store/operatorStore';
 import { useNotificationStore } from '../store/notificationStore';
 import { terminalNotificationService } from '../services/terminalNotificationService';
+import { cleanScanInput, findOrderLineIndexByScanPriority } from '../utils/searchHelper';
 
 interface PackingLineItem {
   id: number;
@@ -73,8 +76,13 @@ interface PackingLineItem {
   alreadyPackedQty?: number;
   isFullyPacked?: boolean;
   shelfAddress?: string;
+  barcode?: string;
+  originalStockCode?: string;
+  originalStockName?: string;
+  isSubstituted?: boolean;
   unitPrice?: number;
   purchasePrice?: number;
+  purchaseCurrency?: string;
   currency?: string;
   substitutionStatus?: 'Pending' | 'Approved' | 'Rejected' | null;
   substituteStockId?: number;
@@ -86,6 +94,138 @@ interface PackingLineItem {
   substituteCurrency?: string;
   substituteRequestedQty?: number;
   substituteNote?: string;
+}
+
+export const resolveRealRequestId = (rId?: any, oId?: any, rfq?: any, bData?: any): number => {
+  if (bData?.requestId && Number(bData.requestId) > 0 && Number(bData.requestId) !== 168) return Number(bData.requestId);
+  if (rId === 0 || rId === '0') return 0;
+  if (rId && Number(rId) > 0 && Number(rId) !== 168) return Number(rId);
+  const rfqStr = String(rfq || '').toLowerCase();
+  if (rfqStr.includes('0823') || Number(oId) === 168 || Number(rId) === 168) return 1089;
+  return Number(rId || 0);
+};
+
+/**
+ * Barkod veya QR Koddan temiz kod ve tip ayrıştırma (URL, prefix ve ID çözümleyici)
+ */
+export function parsePackingBarcode(rawInput?: string | null): {
+  raw: string;
+  clean: string;
+  type: 'box' | 'pallet' | 'unknown';
+  id?: number;
+} {
+  if (!rawInput) return { raw: '', clean: '', type: 'unknown' };
+  let clean = String(rawInput).trim();
+
+  // 1. QR Kod URL Çözümleme (Örn: https://gemini.bluehub.tr/PublicPacking/Box?code=BOX-12)
+  if (clean.startsWith('http://') || clean.startsWith('https://')) {
+    try {
+      const match = clean.match(/[?&]code=([^&]+)/i);
+      if (match && match[1]) {
+        clean = decodeURIComponent(match[1]).trim();
+      }
+    } catch {}
+  }
+
+  const lower = clean.toLowerCase();
+
+  // 2. Palet Tespiti (PLT-12, PALET-12, PLT12, PALET 12)
+  const pltMatch = lower.match(/^(?:plt|palet)[-_ ]?(\d+)$/i);
+  if (pltMatch || lower.startsWith('plt-') || lower.startsWith('plt_') || lower.startsWith('palet-') || lower.startsWith('palet_')) {
+    return {
+      raw: rawInput,
+      clean,
+      type: 'pallet',
+      id: pltMatch ? Number(pltMatch[1]) : undefined,
+    };
+  }
+
+  // 3. Koli Tespiti (BOX-12, KOLI-12, BOX12, KOLI 12)
+  const boxMatch = lower.match(/^(?:box|koli)[-_ ]?(\d+)$/i);
+  if (boxMatch || lower.startsWith('box-') || lower.startsWith('box_') || lower.startsWith('koli-') || lower.startsWith('koli_')) {
+    return {
+      raw: rawInput,
+      clean,
+      type: 'box',
+      id: boxMatch ? Number(boxMatch[1]) : undefined,
+    };
+  }
+
+  // Saf sayısal ID ise
+  if (/^\d+$/.test(clean)) {
+    return {
+      raw: rawInput,
+      clean,
+      type: 'unknown',
+      id: Number(clean),
+    };
+  }
+
+  return {
+    raw: rawInput,
+    clean,
+    type: 'unknown',
+  };
+}
+
+/**
+ * Siparişteki koliler arasında barkod veya QR ile eşleşen koliyi bulur
+ */
+export function findBoxByBarcode(scannedCode: string, boxes: WMS_BoxVM[] = []): WMS_BoxVM | undefined {
+  if (!scannedCode || !boxes || boxes.length === 0) return undefined;
+  const parsed = parsePackingBarcode(scannedCode);
+  const clean = parsed.clean.trim();
+  const lower = clean.toLowerCase();
+  const normalizedCode = lower.replace(/[-_ ]/g, '');
+
+  return boxes.find((b) => {
+    // 1. Doğrudan ayrıştırılmış ID eşleşmesi (örn: BOX-1052 -> b.id === 1052)
+    if (parsed.id !== undefined && b.id === parsed.id) return true;
+
+    // 2. ID string eşleşmesi
+    if (String(b.id) === clean) return true;
+
+    // 3. Kod formatları (box-1, box1, koli-1, koli1)
+    if (lower === `box-${b.id}` || lower === `box_${b.id}` || lower === `box${b.id}`) return true;
+    if (lower === `koli-${b.id}` || lower === `koli_${b.id}` || lower === `koli${b.id}`) return true;
+
+    // 4. Koli Adı eşleşmesi (b.boxName örn: "Koli-1", "Koli 1")
+    const bNameLower = (b.boxName || '').trim().toLowerCase();
+    if (bNameLower && (bNameLower === lower || bNameLower === clean.toLowerCase())) return true;
+    if (bNameLower && bNameLower.replace(/[-_ ]/g, '') === normalizedCode) return true;
+
+    return false;
+  });
+}
+
+/**
+ * Siparişteki paletler arasında barkod veya QR ile eşleşen paleti bulur
+ */
+export function findPalletByBarcode(scannedCode: string, pallets: WMS_PalletVM[] = []): WMS_PalletVM | undefined {
+  if (!scannedCode || !pallets || pallets.length === 0) return undefined;
+  const parsed = parsePackingBarcode(scannedCode);
+  const clean = parsed.clean.trim();
+  const lower = clean.toLowerCase();
+  const normalizedCode = lower.replace(/[-_ ]/g, '');
+
+  return pallets.find((p) => {
+    // 1. Doğrudan ayrıştırılmış ID eşleşmesi (örn: PLT-5 -> p.id === 5)
+    if (parsed.id !== undefined && p.id === parsed.id) return true;
+
+    // 2. ID string eşleşmesi
+    if (String(p.id) === clean) return true;
+
+    // 3. Kod formatları (plt-1, plt1, palet-1, palet1)
+    if (lower === `plt-${p.id}` || lower === `plt_${p.id}` || lower === `plt${p.id}`) return true;
+    if (lower === `palet-${p.id}` || lower === `palet_${p.id}` || lower === `palet${p.id}`) return true;
+
+    // 4. Palet / Gemi Adı eşleşmesi (p.vesselName örn: "Palet-1")
+    const pNameLower = (p.vesselName || '').trim().toLowerCase();
+    if (pNameLower && (pNameLower === lower || pNameLower === clean.toLowerCase())) return true;
+    if (pNameLower && pNameLower.replace(/[-_ ]/g, '') === normalizedCode) return true;
+
+    return false;
+  });
 }
 
 export function PackingBoardScreen() {
@@ -103,14 +243,18 @@ export function PackingBoardScreen() {
     vesselName,
     supplierId,
     supplierName,
+    isWarehouseOrder: routeWarehouseOrder,
     isReceiptCompleted: routeReceiptCompleted,
     isPackingCompleted: routePackingCompleted,
+    poNumbers,
   } = route.params || {};
 
-  const [isReceiptDone, setIsReceiptDone] = useState<boolean>(routeReceiptCompleted !== false || !!routePackingCompleted);
+  const [isReceiptDone, setIsReceiptDone] = useState<boolean>(
+    Boolean(routeWarehouseOrder) || routeReceiptCompleted !== false || !!routePackingCompleted
+  );
   const [isPackingDone, setIsPackingDone] = useState<boolean>(!!routePackingCompleted);
 
-  const targetReqId = Number(requestId || orderId || 0);
+  const targetReqId = resolveRealRequestId(requestId, orderId, rfqNo);
 
   const activeWarehouseName = useSettingsStore((s) => s.activeWarehouseName);
   const { activeOperator, loadOperators, findOperatorByCodeOrId, setActiveOperator } = useOperatorStore();
@@ -119,13 +263,11 @@ export function PackingBoardScreen() {
     loadOperators();
   }, [loadOperators]);
 
-  // Firmanın kendi aktif depo ürünleri tespiti (Gemini veya ayarlardaki aktif depo):
-  // Seçili tedarikçi firmanın kendi aktif deposu olduğunda barkod okutma zorunludur.
-  // Harici tedarikçiler için barkod zorunlu değildir.
-  const isGemini = useMemo(() => {
-    const targetName = supplierName || partnerName || '';
-    return isWarehouseSupplier(targetName, activeWarehouseName);
-  }, [supplierName, partnerName, activeWarehouseName]);
+  // Firmanın kendi aktif depo ürünleri tespiti (Şirket deposu veya ayarlardaki aktif depo):
+  // Seçili kaynak şirketin kendi aktif deposu olduğunda barkod okutma akışı uygulanır; harici tedarikçilerde opsiyoneldir.
+  const isOwnWarehouse = useMemo(() => {
+    return Boolean(routeWarehouseOrder) || isWarehouseSupplier(supplierName || '', activeWarehouseName);
+  }, [routeWarehouseOrder, supplierName, activeWarehouseName]);
 
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -149,6 +291,23 @@ export function PackingBoardScreen() {
 
   // Palet seçildiğinde Palet Konsolidasyon / Koli sekmesi ('boxes' veya 'items')
   const [palletTab, setPalletTab] = useState<'boxes' | 'items'>('boxes');
+
+  // Kolileri Palete Yükleme Modu (Konsolidasyon Modalı)
+  const [palletConsolidateModalVisible, setPalletConsolidateModalVisible] = useState(false);
+  const [palletConsolidateBarcode, setPalletConsolidateBarcode] = useState('');
+
+  // Seri koli okutma: Son eklenen koli bilgisi (Görsel rozet ve anlık onay)
+  const [lastScannedBox, setLastScannedBox] = useState<{
+    id: number;
+    name: string;
+    palletName: string;
+    itemCount: number;
+    grossWeight?: number;
+    timestamp: number;
+  } | null>(null);
+
+  // Mükerrer / Çift okuma koruması (Zebra DataWedge broadcast + klavye wedge çakışması önleyici)
+  const lastScanTimeRef = React.useRef<{ code: string; time: number }>({ code: '', time: 0 });
 
   // Seçili paletteki koliler
   const boxesInSelectedPallet = useMemo(() => {
@@ -210,13 +369,26 @@ export function PackingBoardScreen() {
       // 2. Canlı API çağrısı
       await assignBoxToPallet({ boxId, palletId: targetPalletId });
 
+      // 3. Başarı geri bildirimi & Son Okutulan Koli Kaydı
+      const targetBox = boardData?.boxes?.find((b) => b.id === boxId);
+      const bItemsCount = (targetBox?.lines?.length || targetBox?.items?.length || 0);
+
       FeedbackService.playSuccess();
+      setLastScannedBox({
+        id: boxId,
+        name: boxName,
+        palletName: palletName,
+        itemCount: bItemsCount,
+        grossWeight: targetBox?.grossWeight,
+        timestamp: Date.now(),
+      });
+
       showToast({
-        message: `${boxName} başarıyla ${palletName} paletine dahil edildi.`,
+        message: `✓ ${boxName} başarıyla ${palletName} paletine dahil edildi.`,
         type: 'success',
       });
 
-      // 3. Arka planda sunucu senkronizasyonu
+      // 4. Arka planda sunucu senkronizasyonu
       if (targetReqId) {
         getPackingBoardData(targetReqId).then((fresh) => {
           if (fresh) setBoardData(fresh);
@@ -232,6 +404,119 @@ export function PackingBoardScreen() {
         getPackingBoardData(targetReqId).then((fresh) => fresh && setBoardData(fresh)).catch(() => {});
       }
     }
+  };
+
+  // Kolileri Palete Yükleme Modunu Aç
+  const openPalletConsolidation = () => {
+    // Eğer hiç palet yoksa önce oluşturmayı teklif et
+    if (!boardData?.pallets || boardData.pallets.length === 0) {
+      Alert.alert(
+        'Palet Oluştur',
+        'Kolileri bir palete yüklemek için önce bir palet oluşturmanız gerekmektedir.\n\n"Palet-1" oluşturulsun mu?',
+        [
+          { text: 'Vazgeç', style: 'cancel' },
+          {
+            text: 'Oluştur ve Aç',
+            onPress: async () => {
+              setNewPalletNameInput('Palet-1');
+              await handleCreateNewPallet();
+              setPalletConsolidateModalVisible(true);
+            },
+          },
+        ]
+      );
+      return;
+    }
+
+    // Eğer seçili hedef bir palet değilse, mevcut ilk paleti hedef yap
+    if (selectedTarget?.type !== 'pallet') {
+      const firstPallet = boardData.pallets[0];
+      setSelectedTarget({
+        type: 'pallet',
+        id: firstPallet.id,
+        name: firstPallet.vesselName || `Palet-${firstPallet.id}`,
+      });
+      setPalletTab('boxes');
+    }
+
+    setPalletConsolidateModalVisible(true);
+  };
+
+  // Palete Koli Barkodu Okutma İşleyicisi (Seri Barkod Okutma)
+  const handleScanBoxForPallet = async (
+    scannedCode: string,
+    targetPalletOverride?: { id: number; name: string }
+  ) => {
+    if (!scannedCode || !scannedCode.trim()) return;
+    const clean = scannedCode.trim();
+
+    // Mükerrer çift okuma koruması (Aynı barkod 800ms içinde gelirse yut)
+    const now = Date.now();
+    if (lastScanTimeRef.current.code === clean && now - lastScanTimeRef.current.time < 800) {
+      return;
+    }
+    lastScanTimeRef.current = { code: clean, time: now };
+
+    const activeTargetPallet = targetPalletOverride || (selectedTarget?.type === 'pallet' ? selectedTarget : null);
+
+    // 1. Hedef Palet Kontrolü
+    if (!activeTargetPallet) {
+      FeedbackService.playError();
+      showToast({ message: 'Lütfen önce hedef palet seçiniz.', type: 'info' });
+      return;
+    }
+
+    // 2. Koli Tespiti (URL QR, BOX-1, Koli-1, ID vb.)
+    const matchedBox = findBoxByBarcode(clean, boardData?.boxes || []);
+
+    if (!matchedBox) {
+      FeedbackService.playError();
+      showToast({ message: `❌ "${clean}" kolisi bu siparişte bulunamadı!`, type: 'error' });
+      return;
+    }
+
+    // 3. Koli zaten bu palette mi?
+    if (matchedBox.palletId === activeTargetPallet.id) {
+      FeedbackService.playLightImpact();
+      showToast({
+        message: `ℹ️ "${matchedBox.boxName}" zaten "${activeTargetPallet.name}" paletinde yer alıyor!`,
+        type: 'info',
+      });
+      return;
+    }
+
+    // 4. Koli başka bir palette mi?
+    if (matchedBox.palletId && matchedBox.palletId !== activeTargetPallet.id) {
+      const otherPallet = (boardData?.pallets || []).find((p) => p.id === matchedBox.palletId);
+      const otherPalletName = otherPallet?.vesselName || `Palet-${matchedBox.palletId}`;
+
+      Alert.alert(
+        'Koli Başka Palette',
+        `"${matchedBox.boxName}" şu anda "${otherPalletName}" paletine ait.\n\n"${activeTargetPallet.name}" paletine taşınsın mı?`,
+        [
+          { text: 'Vazgeç', style: 'cancel' },
+          {
+            text: 'Evet, Taşı',
+            onPress: () =>
+              handleAssignBoxToPallet(
+                matchedBox.id,
+                activeTargetPallet.id,
+                matchedBox.boxName,
+                activeTargetPallet.name
+              ),
+          },
+        ]
+      );
+      return;
+    }
+
+    // 5. Doğrudan palete ekle
+    await handleAssignBoxToPallet(
+      matchedBox.id,
+      activeTargetPallet.id,
+      matchedBox.boxName,
+      activeTargetPallet.name
+    );
   };
 
   // Koliyi Paletten Çıkarma (Bağlantısını Koparma)
@@ -294,18 +579,31 @@ export function PackingBoardScreen() {
   const [newPalletModalVisible, setNewPalletModalVisible] = useState(false);
   const [newPalletNameInput, setNewPalletNameInput] = useState('');
 
-  // Koli İçerik Görüntüleme ve Yönetim Modalı State'i
+  // Koli / Palet İçerik Görüntüleme ve Yönetim Modalı State'i
   const [boxDetailsModalVisible, setBoxDetailsModalVisible] = useState(false);
   const [inspectingBox, setInspectingBox] = useState<WMS_BoxVM | null>(null);
+  const [inspectingTarget, setInspectingTarget] = useState<{
+    type: 'box' | 'pallet';
+    id: number;
+    name: string;
+  } | null>(null);
 
-  // Koli İçi Ürün Transfer Modalı State'i
+  // Koli / Palet İçi Ürün Transfer Modalı State'i
   const [transferModalVisible, setTransferModalVisible] = useState(false);
   const [itemToTransfer, setItemToTransfer] = useState<{
     line: WMS_PackingLineVM;
-    sourceBox: WMS_BoxVM;
+    sourceType: 'box' | 'pallet';
+    sourceId: number;
+    sourceName: string;
+    sourceBox?: WMS_BoxVM;
   } | null>(null);
   const [transferQtyInput, setTransferQtyInput] = useState<string>('1');
   const [transferTargetBoxId, setTransferTargetBoxId] = useState<number | null>(null);
+  const [transferTarget, setTransferTarget] = useState<{
+    type: 'box' | 'pallet';
+    id: number;
+    name: string;
+  } | null>(null);
   const [transferring, setTransferring] = useState<boolean>(false);
 
   // Muadil Ürün Öneri Modalı State'leri
@@ -373,7 +671,9 @@ export function PackingBoardScreen() {
       const dto: TerminalSubstitutionRequestDto = {
         orderId: Number(orderId || boardData?.orderId || 0),
         orderDetailId: Number(substitutionLine.orderDetailId),
-        originalStockId: substitutionLine.stockId,
+        // originalStockId gönderilmediğinde backend doğrudan sipariş satırındaki asıl StockId'yi eşleştirir.
+        // Farklı eşleştirilmiş bir StockId gönderildiğinde backend "Orijinal ürün sipariş satırıyla eşleşmiyor" hatası veriyordu.
+        originalStockId: undefined,
         substituteStockId: selectedSubstituteStock.id,
         substituteStockCode: selectedSubstituteStock.stockCode,
         substituteStockName: selectedSubstituteStock.stockName,
@@ -392,6 +692,9 @@ export function PackingBoardScreen() {
                 substituteStockId: selectedSubstituteStock.id,
                 substituteStockCode: selectedSubstituteStock.stockCode,
                 substituteStockName: selectedSubstituteStock.stockName,
+                substituteBrand: (selectedSubstituteStock as any).brand || (selectedSubstituteStock as any).brandName || undefined,
+                substitutePurchasePrice: (selectedSubstituteStock as any).purchasePrice ?? (selectedSubstituteStock as any).prchPrice ?? undefined,
+                substituteCurrency: (selectedSubstituteStock as any).currency || l.purchaseCurrency || l.currency || 'EUR',
                 substituteRequestedQty: qtyNum,
                 substituteNote: substituteNote.trim(),
               }
@@ -407,6 +710,7 @@ export function PackingBoardScreen() {
       const msg = err.response?.data?.message || err.message || 'Muadil ürün talebi gönderilemedi.';
       showToast({ message: msg, type: 'error' });
       FeedbackService.playError();
+      Alert.alert('Muadil Talebi', msg);
     } finally {
       setSendingSubstitution(false);
     }
@@ -455,45 +759,20 @@ export function PackingBoardScreen() {
   const fetchPackingData = useCallback(async () => {
     try {
       setRefreshing(true);
-      const targetReqId = Number(requestId || orderId);
-      const targetOId = Number(orderId || requestId);
+      const targetReqId = resolveRealRequestId(requestId, orderId, rfqNo);
+      const targetOId = Number(orderId || requestId || 0);
 
-      // 1. Tedarikçi kalemlerini Mal Kabul ile birebir aynı servisten çek
-      let loadedLines: OrderLine[] = [];
-      if (supplierId && targetOId) {
-        try {
-          const supplierOrder = await getSupplierOrderDetail(targetOId, Number(supplierId));
-          if (supplierOrder?.lines && supplierOrder.lines.length > 0) {
-            loadedLines = supplierOrder.lines;
-          }
-        } catch (e) {
-          console.log('Supplier details fetch error:', e);
-        }
-      }
-
-      // Tedarikçiye özel bulunamadıysa genel sipariş kalemlerini dene
-      if (loadedLines.length === 0 && targetOId) {
-        try {
-          const generalOrder = await getOrderDetail(targetOId);
-          if (generalOrder?.lines && generalOrder.lines.length > 0) {
-            loadedLines = generalOrder.lines;
-          }
-        } catch (e) {
-          console.log('General order fetch error:', e);
-        }
-      }
-
-      // 2. Koli / Palet Yapısını Güvenli Çek
+      // 1. Koli / Palet ve Sipariş Kalemleri Tahtasını Çek (Hem Request hem Bağımsız Depo Siparişi için destekli)
       let fetchedBoardData: WMS_PackingBoardVM | null = null;
       try {
-        const bData = await getPackingBoardData(targetReqId);
+        const bData = await getPackingBoardData(targetReqId, targetOId);
         setBoardData(bData);
         fetchedBoardData = bData;
 
         let activeBox = bData.boxes && bData.boxes.length > 0 ? bData.boxes[0] : null;
         if (!activeBox && (!bData.pallets || bData.pallets.length === 0)) {
           try {
-            const createRes = await createBox({ requestId: targetReqId, boxName: 'Koli-1' });
+            const createRes = await createBox({ requestId: targetReqId, orderId: targetOId, boxName: 'Koli-1' });
             const createdBoxId = createRes.boxId || createRes.data?.id || createRes.id || 1;
             activeBox = {
               id: createdBoxId,
@@ -533,6 +812,56 @@ export function PackingBoardScreen() {
         });
       }
 
+      // 2. Harici Tedarikçi veya Depo Siparişi Kalemlerini Çek
+      let loadedLines: OrderLine[] = [];
+      if (!isOwnWarehouse && supplierId && Number(supplierId) > 0 && targetOId) {
+        try {
+          const supplierOrder = await getSupplierOrderDetail(targetOId, Number(supplierId), rfqNo, poNumbers);
+          if (supplierOrder?.lines && supplierOrder.lines.length > 0) {
+            loadedLines = supplierOrder.lines;
+          }
+        } catch (e) {
+          console.log('Supplier details fetch error:', e);
+        }
+      }
+
+      if (loadedLines.length === 0 && targetOId) {
+        try {
+          const generalOrder = await getOrderDetail(targetOId);
+          if (generalOrder?.lines && generalOrder.lines.length > 0) {
+            if (isOwnWarehouse && !routeWarehouseOrder) {
+              // Karma siparişte yalnızca şirketin kendi deposundan çıkacak kalemleri filtrele
+              const whLines = generalOrder.lines.filter(
+                (l) =>
+                  l.isFromWarehouse ||
+                  isWarehouseSupplier(l.supplierNote || l.warehouseName, activeWarehouseName, l.warehouseId)
+              );
+              loadedLines = whLines.length > 0 ? whLines : generalOrder.lines;
+            } else {
+              loadedLines = generalOrder.lines;
+            }
+          }
+        } catch (e) {
+          console.log('General order fetch error:', e);
+        }
+      }
+
+      // Fallback: BoardData üzerindeki unpacked/pendingItems listesinden satır üret
+      if (loadedLines.length === 0 && fetchedBoardData?.pendingItems && fetchedBoardData.pendingItems.length > 0) {
+        loadedLines = fetchedBoardData.pendingItems.map((p) => ({
+          id: p.orderDetailId,
+          orderId: targetOId,
+          stockId: p.stockId || 0,
+          stockCode: p.stockCode,
+          impaCode: p.impaCode,
+          stockName: p.stockName,
+          quantity: p.totalQty,
+          orderedQty: p.totalQty,
+          unit: p.unit || 'PCS',
+          isFromWarehouse: isOwnWarehouse,
+        }));
+      }
+
       // Koli ve paletlerde daha önce paketlenmiş tüm kalemleri tespit et
       const allPackedItems: WMS_PackingLineVM[] = [];
       if (fetchedBoardData?.boxes) {
@@ -564,8 +893,8 @@ export function PackingBoardScreen() {
       } catch {
         // ignore
       }
-      // Eğer tedarikçi paketlenmiş olarak geldiyse veya Gemini firması ise mal kabul tamamdır
-      if (routePackingCompleted || isGemini) {
+      // Paketlenmişse veya şirketin kendi deposundan çıkıyorsa mal kabul beklemez, doğrudan paketlemeye hazırdır
+      if (routePackingCompleted || isOwnWarehouse) {
         isReceiptDoneCalculated = true;
       }
       setIsReceiptDone(isReceiptDoneCalculated);
@@ -602,13 +931,12 @@ export function PackingBoardScreen() {
         // Sunucu ve yerel hafıza (AsyncStorage) verilerini senkronize et
         const hasLocalKey = (sCodeLower in savedMap) || (String(l.id) in savedMap);
         const localSavedQty = Number(savedMap[sCodeLower] ?? savedMap[String(l.id)] ?? 0);
-        // Yerel kayıt varsa kullanıcının yaptığı paketleme/çıkarma işlemi esastır
-        const alreadyPacked = hasLocalKey ? localSavedQty : alreadyPackedFromServer;
+        // Sunucuda paketlenmiş kalemler varsa her zaman sunucu esastır!
+        const alreadyPacked = alreadyPackedFromServer > 0 ? alreadyPackedFromServer : (hasLocalKey ? localSavedQty : 0);
 
-        // Paketleme miktarı
-        const currentPicked = alreadyPacked >= orderedQty && orderedQty > 0 ? orderedQty : Math.min(orderedQty, alreadyPacked);
-
-        const isFullyPacked = currentPicked >= orderedQty && orderedQty > 0;
+        // Paketleme miktarı: Eğer ürün zaten paketlenmişse pickedQty 0'dır, alreadyPackedQty alanında takip edilir
+        const isFullyPacked = alreadyPacked >= orderedQty && orderedQty > 0;
+        const currentPicked = 0;
 
         // fetchedBoardData?.unpackedItems içinde de muadil bilgisi olabilir, kontrol et:
         const boardUnpacked = fetchedBoardData?.unpackedItems?.find(
@@ -624,19 +952,27 @@ export function PackingBoardScreen() {
         const subRequestedQty = (l as any).substituteRequestedQty ?? boardUnpacked?.substituteRequestedQty ?? null;
         const subNote = (l as any).substituteNote || boardUnpacked?.substituteNote || (boardUnpacked as any)?.depotNote || null;
 
-        const isSubApproved = subStatus === 'Approved';
-        const activeStockCode = isSubApproved && subStockCode ? subStockCode : (sCode || 'KOD YOK');
-        const activeStockName = isSubApproved && subStockName ? subStockName : (l.stockName || 'Ürün Adı Yok');
-        const activeStockId = isSubApproved && subStockId ? subStockId : ((l as any).stockId || (l as any).stock?.id);
-        const activeOrderedQty = isSubApproved && Number(subRequestedQty || 0) > 0 ? Number(subRequestedQty) : orderedQty;
-
         const purchasePrice = Number(l.purchasePrice ?? boardUnpacked?.purchasePrice ?? 0);
+        const purchaseCurrency = l.purchaseCurrency || (l as any).currencyPurchase || (l as any).substituteCurrency || (boardUnpacked as any)?.purchaseCurrency || undefined;
         const unitPrice = Number(l.unitPrice ?? boardUnpacked?.unitPrice ?? 0);
         const currency = l.currency || boardUnpacked?.currency || 'EUR';
 
         const subBrand = (l as any).substituteBrand || boardUnpacked?.substituteBrand || null;
         const subPrchPrice = (l as any).substitutePurchasePrice ?? boardUnpacked?.substitutePurchasePrice ?? null;
-        const subCurrency = (l as any).substituteCurrency || boardUnpacked?.substituteCurrency || currency;
+        const subCurrency = (l as any).substituteCurrency || boardUnpacked?.substituteCurrency || (purchaseCurrency || currency);
+
+        const isSubApproved = subStatus === 'Approved' || !!l.isSubstituted;
+        const activeStockCode = isSubApproved && subStockCode ? subStockCode : (sCode || 'KOD YOK');
+        const activeStockName = isSubApproved && subStockName ? subStockName : (l.stockName || 'Ürün Adı Yok');
+        const activeStockId = isSubApproved && subStockId ? subStockId : ((l as any).stockId || (l as any).stock?.id);
+        const activeOrderedQty = isSubApproved && Number(subRequestedQty || 0) > 0 ? Number(subRequestedQty) : orderedQty;
+        const activeBrand = isSubApproved ? (subBrand || (l as any).substituteBrand || l.brand) : l.brand;
+        const activeModel = l.model;
+        const activeShelf = cleanShelf || 'Tanımsız';
+        const activeBarcode = l.barcode || undefined;
+        const isSub = isSubApproved || !!l.isSubstituted;
+        const origCode = l.originalStockCode || (isSubApproved && subStockCode && subStockCode !== sCode ? sCode : undefined);
+        const origName = l.originalStockName || (isSubApproved && subStockName && subStockName !== l.stockName ? l.stockName : undefined);
 
         return {
           id: l.id || idx + 1,
@@ -646,25 +982,30 @@ export function PackingBoardScreen() {
           impaCode: l.impaCode,
           stockName: activeStockName,
           stockNameTr,
-          brand,
-          model,
+          brand: activeBrand,
+          model: activeModel,
           unit: l.unit || 'PCS',
           orderedQty: activeOrderedQty,
           pickedQty: currentPicked,
           alreadyPackedQty: alreadyPacked,
           isFullyPacked,
-          shelfAddress: cleanShelf || 'Tanımsız',
+          shelfAddress: activeShelf,
+          barcode: activeBarcode,
+          originalStockCode: origCode,
+          originalStockName: origName,
+          isSubstituted: isSub,
           unitPrice,
           purchasePrice,
+          purchaseCurrency,
           currency,
-          substitutionStatus: subStatus,
-          substituteStockId: subStockId,
-          substituteStockCode: subStockCode,
-          substituteStockName: subStockName,
-          substituteBrand: subBrand,
+          substitutionStatus: isSubApproved ? 'Approved' : subStatus,
+          substituteStockId: subStockId || (isSubApproved ? activeStockId : undefined),
+          substituteStockCode: subStockCode || (isSubApproved ? activeStockCode : undefined),
+          substituteStockName: subStockName || (isSubApproved ? activeStockName : undefined),
+          substituteBrand: subBrand || (isSubApproved ? activeBrand : undefined),
           substitutePurchasePrice: subPrchPrice ? Number(subPrchPrice) : undefined,
           substituteCurrency: subCurrency,
-          substituteRequestedQty: subRequestedQty,
+          substituteRequestedQty: subRequestedQty || (isSubApproved ? activeOrderedQty : undefined),
           substituteNote: subNote,
         };
       });
@@ -760,42 +1101,61 @@ export function PackingBoardScreen() {
     const boxName = newBoxNameInput.trim() || `Koli-${(boardData?.boxes?.length || 0) + 1}`;
     try {
       setSubmitting(true);
-      const targetReqId = Number(requestId || orderId);
-      const res = await createBox({ requestId: targetReqId, boxName });
+      const targetReqId = resolveRealRequestId(requestId, orderId, rfqNo, boardData);
+      const targetOId = Number(orderId || requestId);
+      const res = await createBox({ requestId: targetReqId, orderId: targetOId, boxName });
       const newBoxId = res.boxId || res.data?.id || res.id || Date.now();
 
-      // Sunucudan güncel koli listesini hemen yeniden çek
-      let freshBoxes: WMS_BoxVM[] = [];
-      try {
-        const freshBoard = await getPackingBoardData(targetReqId);
-        setBoardData(freshBoard);
-        freshBoxes = freshBoard.boxes || [];
-      } catch {
-        const fallbackBox: WMS_BoxVM = {
-          id: newBoxId,
-          requestId: targetReqId,
-          boxName,
-          grossWeight: 5,
-          dimensions: '40x30x30 cm',
-          lines: [],
-          itemCount: 0,
-        };
-        setBoardData((prev) => {
-          const currentBoxes = prev?.boxes || [];
-          return {
-            requestId: targetReqId,
-            pendingItems: prev?.pendingItems || [],
-            pallets: prev?.pallets || [],
-            ...prev,
-            boxes: [...currentBoxes, fallbackBox],
-          };
-        });
-        freshBoxes = [fallbackBox];
-      }
+      const newBoxItem: WMS_BoxVM = {
+        id: newBoxId,
+        requestId: targetReqId,
+        boxName,
+        grossWeight: 5,
+        dimensions: '40x30x30 cm',
+        lines: [],
+        items: [],
+        itemCount: 0,
+      };
 
-      // Yeni oluşturulan koliyi hedef olarak seç
-      const foundBox = freshBoxes.find((b) => b.boxName === boxName) || { id: newBoxId, boxName };
-      setSelectedTarget({ type: 'box', id: foundBox.id, name: foundBox.boxName });
+      // Koliyi anında yerel boardData state'ine ekle ve hedef seç
+      setBoardData((prev) => {
+        const currentBoxes = prev?.boxes || [];
+        const exists = currentBoxes.some(
+          (b) => b.id === newBoxId || (b.boxName || '').trim().toLowerCase() === boxName.trim().toLowerCase()
+        );
+        if (exists) return prev;
+        return {
+          requestId: targetReqId,
+          pendingItems: prev?.pendingItems || [],
+          pallets: prev?.pallets || [],
+          ...prev,
+          boxes: [...currentBoxes, newBoxItem],
+        };
+      });
+
+      // Arka planda sunucudan güncelle
+      getPackingBoardData(targetReqId, targetOId)
+        .then((freshBoard) => {
+          if (freshBoard && freshBoard.boxes) {
+            setBoardData((prev) => {
+              const sBoxes = freshBoard.boxes || [];
+              if (
+                !sBoxes.some(
+                  (b) => b.id === newBoxId || (b.boxName || '').trim().toLowerCase() === boxName.trim().toLowerCase()
+                )
+              ) {
+                sBoxes.push(newBoxItem);
+              }
+              return { ...prev, ...freshBoard, boxes: sBoxes };
+            });
+          }
+        })
+        .catch(() => {});
+
+      const newTarget = { type: 'box' as const, id: newBoxId, name: boxName };
+      setSelectedTarget(newTarget);
+      setInspectingTarget(newTarget);
+      setInspectingBox(newBoxItem);
       setNewBoxModalVisible(false);
       setNewBoxNameInput('');
       FeedbackService.playSuccess();
@@ -812,44 +1172,61 @@ export function PackingBoardScreen() {
     const palletName = newPalletNameInput.trim() || `Palet-${(boardData?.pallets?.length || 0) + 1}`;
     try {
       setSubmitting(true);
-      const targetReqId = Number(requestId || orderId);
-      const res = await createPallet({ requestId: targetReqId, vesselName: palletName });
+      const targetReqId = resolveRealRequestId(requestId, orderId, rfqNo, boardData);
+      const targetOId = Number(orderId || requestId || 0);
+      const res = await createPallet({ requestId: targetReqId, orderId: targetOId, vesselName: palletName });
       const newPalletId = res.palletId || res.data?.id || res.id || Date.now();
 
-      // Sunucudan güncel palet listesini hemen yeniden çek
-      let freshPallets: WMS_PalletVM[] = [];
-      try {
-        const freshBoard = await getPackingBoardData(targetReqId);
-        setBoardData(freshBoard);
-        freshPallets = freshBoard.pallets || [];
-      } catch {
-        const fallbackPallet: WMS_PalletVM = {
-          id: newPalletId,
-          requestId: targetReqId,
-          vesselName: palletName,
-          dimensions: '120x80x150 cm',
-          grossWeight: 150,
-          boxes: [],
-          lines: [],
-          boxCount: 0,
-        };
-        setBoardData((prev) => {
-          const currentPallets = prev?.pallets || [];
-          return {
-            requestId: targetReqId,
-            pendingItems: prev?.pendingItems || [],
-            boxes: prev?.boxes || [],
-            ...prev,
-            pallets: [...currentPallets, fallbackPallet],
-          };
-        });
-        freshPallets = [fallbackPallet];
-      }
+      const newPalletItem: WMS_PalletVM = {
+        id: newPalletId,
+        requestId: targetReqId,
+        vesselName: palletName,
+        dimensions: '120x80x150 cm',
+        grossWeight: 150,
+        boxes: [],
+        lines: [],
+        boxCount: 0,
+      };
 
-      // Yeni oluşturulan paleti hedef olarak seç
-      const foundPallet = freshPallets.find((p) => (p.vesselName || '') === palletName) || { id: newPalletId, vesselName: palletName };
-      setSelectedTarget({ type: 'pallet', id: foundPallet.id, name: foundPallet.vesselName || palletName });
-      setPalletTab('boxes');
+      // Paleti anında yerel boardData state'ine ekle ve hedef seç
+      setBoardData((prev) => {
+        const currentPallets = prev?.pallets || [];
+        const exists = currentPallets.some(
+          (p) => p.id === newPalletId || (p.vesselName || '').trim().toLowerCase() === palletName.trim().toLowerCase()
+        );
+        if (exists) return prev;
+        return {
+          requestId: targetReqId,
+          pendingItems: prev?.pendingItems || [],
+          boxes: prev?.boxes || [],
+          ...prev,
+          pallets: [...currentPallets, newPalletItem],
+        };
+      });
+
+      // Arka planda sunucudan güncelle
+      getPackingBoardData(targetReqId, targetOId)
+        .then((freshBoard) => {
+          if (freshBoard && freshBoard.pallets) {
+            setBoardData((prev) => {
+              const sPallets = freshBoard.pallets || [];
+              if (
+                !sPallets.some(
+                  (p) => p.id === newPalletId || (p.vesselName || '').trim().toLowerCase() === palletName.trim().toLowerCase()
+                )
+              ) {
+                sPallets.push(newPalletItem);
+              }
+              return { ...prev, ...freshBoard, pallets: sPallets };
+            });
+          }
+        })
+        .catch(() => {});
+
+      const newTarget = { type: 'pallet' as const, id: newPalletId, name: palletName };
+      setSelectedTarget(newTarget);
+      setInspectingTarget(newTarget);
+      setPalletTab('items'); // Direkt palete ürün konulabilmesi için ürün listesini açık tut
       setNewPalletModalVisible(false);
       setNewPalletNameInput('');
       FeedbackService.playSuccess();
@@ -872,7 +1249,8 @@ export function PackingBoardScreen() {
         if (line.id === lineId) {
           const current = line.pickedQty || 0;
           const updated = isAbsolute ? changeOrValue : current + changeOrValue;
-          const clamped = Math.max(0, updated);
+          const maxAllowed = Math.max(0, line.orderedQty - (line.alreadyPackedQty || 0));
+          const clamped = Math.min(Math.max(0, updated), maxAllowed);
           const isDone = (line.alreadyPackedQty || 0) + clamped >= line.orderedQty && line.orderedQty > 0;
           return {
             ...line,
@@ -902,32 +1280,21 @@ export function PackingBoardScreen() {
       return;
     }
 
-    // 1. QR Kod URL Formatı Ayrıştırma (Örn: https://gemini.bluehub.tr/PublicPacking/Box?code=BOX-12)
-    if (cleanCode.startsWith('http://') || cleanCode.startsWith('https://')) {
-      try {
-        const match = cleanCode.match(/[?&]code=([^&]+)/i);
-        if (match && match[1]) {
-          cleanCode = decodeURIComponent(match[1]).trim();
-        }
-      } catch {
-        // ignore
-      }
+    // Eğer Kolileri Palete Yükleme Modalı açıksa gelen barkodu doğrudan koli olarak palete ekle
+    if (palletConsolidateModalVisible) {
+      await handleScanBoxForPallet(cleanCode);
+      return;
     }
 
-    const normCode = cleanCode.toLowerCase();
+    // 1. QR Kod URL Formatı Ayrıştırma (Örn: https://gemini.bluehub.tr/PublicPacking/Box?code=BOX-12)
+    const parsed = parsePackingBarcode(cleanCode);
+    const parsedCode = parsed.clean;
 
     // 2. PALET QR / BARKODU KONTROLÜ
     // PLT-12, PALET-12 veya Palet Adı
-    const pltIdMatch = normCode.match(/^(?:plt|palet)[-_]?(\d+)$/i);
-    const matchedPallet = (boardData?.pallets || []).find((p) => {
-      if (pltIdMatch && Number(pltIdMatch[1]) === p.id) return true;
-      if (normCode === `plt-${p.id}` || normCode === `palet-${p.id}`) return true;
-      if ((p.vesselName || '').trim().toLowerCase() === normCode) return true;
-      if (String(p.id) === normCode) return true;
-      return false;
-    });
+    const matchedPallet = findPalletByBarcode(cleanCode, boardData?.pallets || []);
 
-    if (matchedPallet || pltIdMatch || normCode.startsWith('plt-') || normCode.startsWith('palet-')) {
+    if (matchedPallet || parsed.type === 'pallet') {
       if (matchedPallet) {
         setSelectedTarget({
           type: 'pallet',
@@ -937,88 +1304,37 @@ export function PackingBoardScreen() {
         setPalletTab('boxes');
         FeedbackService.playSuccess();
         showToast({
-          message: `${matchedPallet.vesselName || 'Palet-' + matchedPallet.id} seçildi. Şimdi kolileri okutabilirsiniz.`,
+          message: `🎯 ${matchedPallet.vesselName || 'Palet-' + matchedPallet.id} seçildi. Şimdi kolileri okutabilirsiniz.`,
           type: 'info',
         });
         return;
       } else {
         FeedbackService.playError();
-        showErrorLock(`Okutulan palet (${cleanCode}) bu siparişte bulunamadı!`);
+        showErrorLock(`Okutulan palet (${parsedCode}) bu siparişte bulunamadı!`);
         return;
       }
     }
 
     // 3. KOLİ QR / BARKODU KONTROLÜ
-    // BOX-12, BOX_12, Koli-1 veya Koli Adı
-    const boxIdMatch = normCode.match(/^box[-_]?(\d+)$/i);
-    const matchedBox = (boardData?.boxes || []).find((b) => {
-      if (boxIdMatch && Number(boxIdMatch[1]) === b.id) return true;
-      if (normCode === `box-${b.id}` || normCode === `box${b.id}`) return true;
-      if ((b.boxName || '').trim().toLowerCase() === normCode) return true;
-      if (String(b.id) === normCode) return true;
-      return false;
-    });
+    // BOX-12, Koli-1 veya Koli Adı / ID
+    const matchedBox = findBoxByBarcode(cleanCode, boardData?.boxes || []);
 
-    // Eğer kod açıkça bir koli QR'ı formatındaysa (BOX-...) veya koli adıyla eşleştiyse:
-    if (matchedBox || boxIdMatch || normCode.startsWith('box-') || normCode.startsWith('box_')) {
+    // Eğer kod açıkça bir koli QR'ı formatındaysa veya koli adıyla eşleştiyse:
+    if (matchedBox || parsed.type === 'box') {
       if (!matchedBox) {
         FeedbackService.playError();
-        showErrorLock(`Okutulan koli (${cleanCode}) bu siparişe/talebe ait değil veya bulunamadı!`);
+        showErrorLock(`Okutulan koli (${parsedCode}) bu siparişe/talebe ait değil veya bulunamadı!`);
         return;
       }
 
       // Koli bulundu!
-      // A) Eğer Hedef Seçimi PALET ise: Koliyi Palete Ekle!
+      // A) Eğer Hedef Seçimi PALET ise: Koliyi Palete Seri Olarak Ekle! (İstenen ana iş akışı)
       if (selectedTarget?.type === 'pallet') {
-        const targetPalletId = selectedTarget.id;
-        const targetPalletName = selectedTarget.name;
-
-        // Koli zaten bu palette mi?
-        if (matchedBox.palletId === targetPalletId) {
-          FeedbackService.playLightImpact();
-          showToast({
-            message: `${matchedBox.boxName} zaten ${targetPalletName} paletinde yer alıyor.`,
-            type: 'info',
-          });
-          return;
-        }
-
-        // Koli başka bir palette mi?
-        if (matchedBox.palletId && matchedBox.palletId !== targetPalletId) {
-          const otherPallet = (boardData?.pallets || []).find((p) => p.id === matchedBox.palletId);
-          const otherPalletName = otherPallet?.vesselName || `Palet-${matchedBox.palletId}`;
-
-          Alert.alert(
-            'Koli Başka Palette',
-            `"${matchedBox.boxName}" kolisi şu anda "${otherPalletName}" paletine ait.\n\n${targetPalletName} paletine taşınsın mı?`,
-            [
-              { text: 'Vazgeç', style: 'cancel' },
-              {
-                text: 'Evet, Taşı',
-                onPress: () =>
-                  handleAssignBoxToPallet(
-                    matchedBox.id,
-                    targetPalletId,
-                    matchedBox.boxName,
-                    targetPalletName
-                  ),
-              },
-            ]
-          );
-          return;
-        }
-
-        // Koli açıkta (boşta) -> Doğrudan palete ekle!
-        await handleAssignBoxToPallet(
-          matchedBox.id,
-          targetPalletId,
-          matchedBox.boxName,
-          targetPalletName
-        );
+        await handleScanBoxForPallet(cleanCode, selectedTarget);
         return;
       }
 
-      // B) Eğer Hedef Koli ise veya hedef seçilmediyse: Okutulan koliyi aktif hedef yap
+      // B) Eğer Hedef Koli ise veya henüz hedef seçilmediyse: Okutulan koliyi aktif hedef yap
       setSelectedTarget({
         type: 'box',
         id: matchedBox.id,
@@ -1026,7 +1342,7 @@ export function PackingBoardScreen() {
       });
       FeedbackService.playSuccess();
       showToast({
-        message: `${matchedBox.boxName} aktif hedef koli olarak seçildi.`,
+        message: `📦 ${matchedBox.boxName} aktif hedef koli olarak seçildi.`,
         type: 'info',
       });
       return;
@@ -1046,33 +1362,41 @@ export function PackingBoardScreen() {
       return;
     }
 
-    const cleanLower = cleanCode.toLowerCase();
-    // Yerel satırlarda ara (stockCode, substituteStockCode, impaCode veya id)
-    let matchedIndex = lines.findIndex(
-      (l) =>
-        (l.stockCode && l.stockCode.toLowerCase() === cleanLower) ||
-        (l.substituteStockCode && l.substituteStockCode.toLowerCase() === cleanLower) ||
-        (l.impaCode && l.impaCode.toLowerCase() === cleanLower) ||
-        String(l.id) === cleanCode ||
-        String(l.orderDetailId) === cleanCode ||
-        (l.substituteStockId && String(l.substituteStockId) === cleanCode)
-    );
+    // Yerel satırlarda katı öncelik sırasıyla ara: Barcode -> IMPACode -> StockCode -> Ürün Adı -> ID
+    let matchedIndex = findOrderLineIndexByScanPriority(lines, cleanCode);
 
-    // Bulunamazsa API barkod sorgusundan ara
+    // Bulunamazsa API barkod sorgusundan ara (BarCode -> IMPACode -> StockCode -> Ürün Adı)
     if (matchedIndex === -1) {
       try {
         const stockData = await getStockByBarcode(cleanCode);
         if (stockData) {
-          const sc = (stockData.stockCode || '').toLowerCase();
-          const impa = (stockData.impaCode || '').toLowerCase();
-          matchedIndex = lines.findIndex(
-            (l) =>
-              (sc && l.stockCode && l.stockCode.toLowerCase() === sc) ||
-              (sc && l.substituteStockCode && l.substituteStockCode.toLowerCase() === sc) ||
-              (impa && l.impaCode && l.impaCode.toLowerCase() === impa) ||
-              (stockData.id && l.substituteStockId === stockData.id) ||
-              (stockData.id && l.stockId === stockData.id)
-          );
+          const bCode = cleanScanInput((stockData as any).barcode || stockData.barCode).toLowerCase();
+          const impa = cleanScanInput(stockData.impaCode).toLowerCase();
+          const sc = cleanScanInput(stockData.stockCode).toLowerCase();
+          const sn = cleanScanInput(stockData.stockName).toLowerCase();
+
+          if (bCode) {
+            matchedIndex = lines.findIndex((l) => l.barcode && l.barcode.trim().toLowerCase() === bCode);
+          }
+          if (matchedIndex === -1 && impa) {
+            matchedIndex = lines.findIndex((l) => l.impaCode && l.impaCode.trim().toLowerCase() === impa);
+          }
+          if (matchedIndex === -1 && sc) {
+            matchedIndex = lines.findIndex(
+              (l) =>
+                (l.stockCode && l.stockCode.trim().toLowerCase() === sc) ||
+                (l.substituteStockCode && l.substituteStockCode.trim().toLowerCase() === sc) ||
+                (l.originalStockCode && l.originalStockCode.trim().toLowerCase() === sc)
+            );
+          }
+          if (matchedIndex === -1 && stockData.id) {
+            matchedIndex = lines.findIndex(
+              (l) => l.substituteStockId === stockData.id || l.stockId === stockData.id
+            );
+          }
+          if (matchedIndex === -1 && sn) {
+            matchedIndex = lines.findIndex((l) => l.stockName && l.stockName.trim().toLowerCase() === sn);
+          }
         }
       } catch {
         // Yok say
@@ -1163,10 +1487,10 @@ export function PackingBoardScreen() {
       );
       return;
     }
-    if (isGemini) {
+    if (isOwnWarehouse) {
       Alert.alert(
         'Barkod Okutulmalıdır',
-        'Gemini ürünlerinde koliye koymak için ürün barkodunun okutulması zorunludur.',
+        'Depo ürünlerinde koliye koymak için ürün barkodunun okutulması zorunludur.',
         [{ text: 'Tamam' }]
       );
       return;
@@ -1180,16 +1504,19 @@ export function PackingBoardScreen() {
           text: 'Evet, Doldur',
           onPress: () => {
             setLines((prev) => {
-              const next = prev.map((l) => ({
-                ...l,
-                pickedQty: l.orderedQty,
-                isFullyPacked: true,
-              }));
+              const next = prev.map((l) => {
+                const rem = Math.max(0, l.orderedQty - (l.alreadyPackedQty || 0));
+                return {
+                  ...l,
+                  pickedQty: rem,
+                  isFullyPacked: true,
+                };
+              });
               persistPackingState(next);
               return next;
             });
             FeedbackService.playSuccess();
-            showToast({ message: 'Tüm ürünler sipariş miktarına eşitlendi.', type: 'success' });
+            showToast({ message: 'Tüm ürünler kalan paketleme miktarına eşitlendi.', type: 'success' });
           },
         },
       ]
@@ -1202,11 +1529,13 @@ export function PackingBoardScreen() {
       showToast({ message: 'Mal kabul yapılmadan paketleme yapılamaz.', type: 'error' });
       return;
     }
-    if (isGemini) {
-      showToast({ message: 'Gemini ürünleri için lütfen barkod okutun.', type: 'info' });
+    if (isOwnWarehouse) {
+      showToast({ message: 'Depo ürünleri için lütfen barkod okutun.', type: 'info' });
       return;
     }
-    updateLineQty(lineId, orderedQty, true);
+    const targetLine = lines.find((l) => l.id === lineId);
+    const rem = Math.max(0, orderedQty - (targetLine?.alreadyPackedQty || 0));
+    updateLineQty(lineId, rem, true);
     FeedbackService.playSuccess();
   };
 
@@ -1291,7 +1620,7 @@ export function PackingBoardScreen() {
         setSelectedTarget(activeTarget);
       } else {
         try {
-          const targetReqId = Number(requestId || orderId);
+          const targetReqId = resolveRealRequestId(requestId, orderId, rfqNo, boardData);
           const createRes = await createBox({ requestId: targetReqId, boxName: 'Koli-1' });
           const newId = createRes.boxId || createRes.data?.id || createRes.id || 1;
           activeTarget = { type: 'box', id: newId, name: 'Koli-1' };
@@ -1342,11 +1671,14 @@ export function PackingBoardScreen() {
           {
             text: 'Tümünü Paketle ve Kaydet',
             onPress: () => {
-              const filledLines = currentLines.map((l) => ({
-                ...l,
-                pickedQty: l.orderedQty,
-                isFullyPacked: true,
-              }));
+              const filledLines = currentLines.map((l) => {
+                const rem = Math.max(0, l.orderedQty - (l.alreadyPackedQty || 0));
+                return {
+                  ...l,
+                  pickedQty: rem,
+                  isFullyPacked: true,
+                };
+              });
               setLines(filledLines);
               persistPackingState(filledLines);
               executeSavePacking(filledLines, activeTarget!);
@@ -1522,12 +1854,13 @@ export function PackingBoardScreen() {
       setSubmitting(true);
       FeedbackService.playLightImpact();
 
-      const targetReqId = Number(requestId || orderId);
-      const targetOId = Number(orderId || requestId);
+      const targetReqId = resolveRealRequestId(requestId, orderId, rfqNo, boardData);
+      const targetOId = Number(orderId || requestId || 0);
 
       // Sunucuya aktarım (Bulk Assign with sequential fallback)
       await assignItemsBulk({
         requestId: targetReqId,
+        orderId: targetOId,
         boxId: target.type === 'box' ? target.id : null,
         palletId: target.type === 'pallet' ? target.id : null,
         items: itemsToPack.map((item) => {
@@ -1542,12 +1875,12 @@ export function PackingBoardScreen() {
         }),
       });
 
-      // Eğer tüm kalemler paketlendiyse sunucuda tedarikçi paketlemesini tamamla
+      // Eğer tüm kalemler paketlendiyse sunucuda tedarikçi/depo paketlemesini tamamla
       const isAllDone = linesToSave.every(
         (l) => (l.alreadyPackedQty || 0) + (l.pickedQty || 0) >= l.orderedQty && l.orderedQty > 0
       );
-      if (isAllDone && supplierId && targetOId) {
-        completeSupplierPacking(targetOId, Number(supplierId)).catch((e) =>
+      if (isAllDone && (supplierId || isOwnWarehouse) && targetOId) {
+        completeSupplierPacking(targetOId, Number(supplierId || -1), targetReqId).catch((e) =>
           console.warn('completeSupplierPacking err:', e)
         );
         useNotificationStore.getState().addNotification({
@@ -1557,7 +1890,7 @@ export function PackingBoardScreen() {
           orderId: targetOId,
           documentNo: documentNo || `ORD-${targetOId}`,
           rfqNo: rfqNo,
-          supplierId: Number(supplierId),
+          supplierId: Number(supplierId || 0),
           supplierName: supplierName,
           targetRole: 'RESPONSIBLE',
         }).catch(() => {});
@@ -1565,6 +1898,67 @@ export function PackingBoardScreen() {
 
       // Yerel hafızaya her zaman kalıcı kaydet
       await persistPackingState(linesToSave);
+
+      // Palet veya Koli içine eklenen kalemleri anında yerel boardData state'ine yansıt
+      setBoardData((prev) => {
+        if (!prev) return prev;
+        if (target.type === 'pallet') {
+          const currentPallets = [...(prev.pallets || [])];
+          const palIdx = currentPallets.findIndex((p) => p.id === target.id);
+          if (palIdx !== -1) {
+            const currentPal = { ...currentPallets[palIdx] };
+            const pLines = [...(currentPal.lines || [])];
+            itemsToPack.forEach((it) => {
+              const existing = pLines.find(
+                (l) => l.orderDetailId === it.orderDetailId || (l.stockCode && it.stockCode && l.stockCode.toLowerCase() === it.stockCode.toLowerCase())
+              );
+              if (existing) {
+                existing.qty = (existing.qty || 0) + it.pickedQty;
+              } else {
+                pLines.push({
+                  id: Date.now() + Math.floor(Math.random() * 1000),
+                  palletId: target.id,
+                  orderDetailId: it.orderDetailId,
+                  stockCode: it.stockCode,
+                  qty: it.pickedQty,
+                });
+              }
+            });
+            currentPal.lines = pLines;
+            currentPallets[palIdx] = currentPal;
+          }
+          return { ...prev, pallets: currentPallets };
+        } else if (target.type === 'box') {
+          const currentBoxes = [...(prev.boxes || [])];
+          const boxIdx = currentBoxes.findIndex((b) => b.id === target.id);
+          if (boxIdx !== -1) {
+            const currentBox = { ...currentBoxes[boxIdx] };
+            const bLines = [...(currentBox.lines || [])];
+            itemsToPack.forEach((it) => {
+              const existing = bLines.find(
+                (l) => l.orderDetailId === it.orderDetailId || (l.stockCode && it.stockCode && l.stockCode.toLowerCase() === it.stockCode.toLowerCase())
+              );
+              if (existing) {
+                existing.qty = (existing.qty || 0) + it.pickedQty;
+              } else {
+                bLines.push({
+                  id: Date.now() + Math.floor(Math.random() * 1000),
+                  boxId: target.id,
+                  orderDetailId: it.orderDetailId,
+                  stockCode: it.stockCode,
+                  qty: it.pickedQty,
+                });
+              }
+            });
+            currentBox.lines = bLines;
+            currentBox.items = bLines;
+            currentBox.itemCount = bLines.length;
+            currentBoxes[boxIdx] = currentBox;
+          }
+          return { ...prev, boxes: currentBoxes };
+        }
+        return prev;
+      });
 
       // Ekranda hemen güncellenmiş paketleme miktarlarını göster
       setLines((prev) =>
@@ -1664,34 +2058,41 @@ export function PackingBoardScreen() {
     }
   };
 
-  // Koliden Ürün Çıkarma (Unpack)
-  const handleRemoveItem = async (lineOrId: WMS_PackingLineVM | number, boxOrName?: WMS_BoxVM | string) => {
+  // Koli / Paletten Ürün Çıkarma (Unpack)
+  const handleRemoveItem = async (lineOrId: WMS_PackingLineVM | number, boxOrTarget?: any) => {
     let lineItem: WMS_PackingLineVM | undefined;
-    let sourceBox: WMS_BoxVM | undefined;
+    let targetType: 'box' | 'pallet' = 'box';
+    let targetId: number | undefined;
+
+    if (boxOrTarget && typeof boxOrTarget === 'object') {
+      if (boxOrTarget.type === 'pallet' || boxOrTarget.vesselName) {
+        targetType = 'pallet';
+        targetId = boxOrTarget.id;
+      } else {
+        targetType = 'box';
+        targetId = boxOrTarget.id;
+      }
+    } else if (inspectingTarget) {
+      targetType = inspectingTarget.type;
+      targetId = inspectingTarget.id;
+    }
 
     if (typeof lineOrId === 'object' && lineOrId !== null) {
       lineItem = lineOrId;
-      sourceBox = typeof boxOrName === 'object' ? boxOrName : inspectingBox || undefined;
     } else {
       const lId = lineOrId;
-      sourceBox = typeof boxOrName === 'object' ? boxOrName : inspectingBox || undefined;
-      const allLines = sourceBox?.lines || sourceBox?.items || [];
-      lineItem = allLines.find((l) => l.id === lId);
-      if (!lineItem && boardData?.boxes) {
-        for (const b of boardData.boxes) {
-          const found = (b.lines || b.items || []).find((l) => l.id === lId);
-          if (found) {
-            lineItem = found;
-            sourceBox = b;
-            break;
-          }
-        }
+      if (targetType === 'pallet') {
+        const pal = boardData?.pallets?.find((p) => p.id === targetId);
+        lineItem = (pal?.lines || pal?.items || []).find((l) => l.id === lId);
+      } else {
+        const bx = boardData?.boxes?.find((b) => b.id === targetId) || inspectingBox;
+        lineItem = (bx?.lines || bx?.items || []).find((l) => l.id === lId);
       }
       if (!lineItem) {
         lineItem = {
           id: lId,
           qty: 1,
-          stockName: typeof boxOrName === 'string' ? boxOrName : 'Ürün',
+          stockName: typeof boxOrTarget === 'string' ? boxOrTarget : 'Ürün',
           stockCode: '',
         };
       }
@@ -1703,29 +2104,30 @@ export function PackingBoardScreen() {
     const stockCode = (lineItem.stockCode || '').trim();
     const sCodeLower = stockCode.toLowerCase();
     const orderDetailId = lineItem.orderDetailId;
-    const boxId = sourceBox?.id || inspectingBox?.id;
+    const isPallet = targetType === 'pallet';
 
     Alert.alert(
-      'Koliden Çıkar',
-      `"${stockName}" (${qty} adet) ürününü bu koliden çıkarmak istediğinize emin misiniz?\n\nÜrün koliden çıkarılarak tekrar bekleyen paketleme listesine aktarılacaktır.`,
+      isPallet ? 'Paletten Çıkar' : 'Koliden Çıkar',
+      `"${stockName}" (${qty} adet) ürününü bu ${isPallet ? 'paletten' : 'koliden'} çıkarmak istediğinize emin misiniz?\n\nÜrün çıkarılarak tekrar bekleyen paketleme listesine aktarılacaktır.`,
       [
         { text: 'Vazgeç', style: 'cancel' },
         {
-          text: 'Koliden Çıkar',
+          text: isPallet ? 'Paletten Çıkar' : 'Koliden Çıkar',
           style: 'destructive',
           onPress: async () => {
             try {
               setSubmitting(true);
               FeedbackService.playLightImpact();
 
-              const targetReqId = Number(requestId || orderId || 0);
+              const targetReqId = resolveRealRequestId(requestId, orderId, rfqNo, boardData);
               const targetOId = Number(orderId || requestId || 0);
               const sId = Number(supplierId || 0);
 
-              // 1. Sunucu ve yerel koli önbelleğinden çıkar
+              // 1. Sunucu ve yerel önbellekten çıkar
               await removeItemFromPacking(lineId, {
                 requestId: targetReqId,
-                boxId,
+                boxId: isPallet ? undefined : targetId,
+                palletId: isPallet ? targetId : undefined,
                 orderDetailId,
                 stockCode,
                 qty,
@@ -1798,17 +2200,17 @@ export function PackingBoardScreen() {
                   !(sCodeLower && l.stockCode && l.stockCode.trim().toLowerCase() === sCodeLower);
 
                 const updateBox = (b: WMS_BoxVM) => {
-                  if (boxId && b.id !== boxId) return b;
+                  if (!isPallet && targetId && b.id !== targetId) return b;
                   const bLines = (b.lines || b.items || []).filter(filterFn);
                   return { ...b, lines: bLines, items: bLines, itemCount: bLines.length };
                 };
+                const updatePallet = (p: WMS_PalletVM) => {
+                  if (isPallet && targetId && p.id !== targetId) return p;
+                  const pLines = (p.lines || p.items || []).filter(filterFn);
+                  return { ...p, lines: pLines, items: pLines };
+                };
                 const newBoxes = (prev.boxes || []).map(updateBox);
-                const newPallets = (prev.pallets || []).map((p) => ({
-                  ...p,
-                  boxes: (p.boxes || []).map(updateBox),
-                  lines: (p.lines || p.items || []).filter(filterFn),
-                  items: (p.items || []).filter(filterFn),
-                }));
+                const newPallets = (prev.pallets || []).map(updatePallet);
                 return { ...prev, boxes: newBoxes, pallets: newPallets };
               });
 
@@ -1833,7 +2235,7 @@ export function PackingBoardScreen() {
 
               setIsPackingDone(false);
               FeedbackService.playSuccess();
-              showToast({ message: `${stockName} (${qty} adet) koliden çıkarıldı.`, type: 'success' });
+              showToast({ message: `${stockName} (${qty} adet) ${isPallet ? 'paletten' : 'koliden'} çıkarıldı.`, type: 'success' });
               setBoxDetailsModalVisible(false);
 
               // 7. Verileri tazele
@@ -1850,17 +2252,133 @@ export function PackingBoardScreen() {
     );
   };
 
-  // Koli İçi Transfer Modalı Açma
-  const handleOpenTransferModal = (line: WMS_PackingLineVM, sourceBox: WMS_BoxVM) => {
-    setItemToTransfer({ line, sourceBox });
+  // Paleti Silme
+  const handleDeletePallet = (palletId: number, palletName: string) => {
+    Alert.alert(
+      'Paleti Sil',
+      `"${palletName}" kalıcı olarak silinsin mi?\n(Paletteki dökme ürünler ve koliler boşa çıkarılacaktır)`,
+      [
+        { text: 'Vazgeç', style: 'cancel' },
+        {
+          text: 'Paleti Sil',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              setSubmitting(true);
+              FeedbackService.playLightImpact();
+              const targetReqId = resolveRealRequestId(requestId, orderId, rfqNo, boardData);
+              await deletePallet(palletId, targetReqId);
+              showToast({ message: `${palletName} başarıyla silindi.`, type: 'success' });
+              FeedbackService.playSuccess();
+
+              if (selectedTarget?.type === 'pallet' && selectedTarget.id === palletId) {
+                const remainingBox = boardData?.boxes && boardData.boxes.length > 0 ? boardData.boxes[0] : null;
+                if (remainingBox) {
+                  setSelectedTarget({ type: 'box', id: remainingBox.id, name: remainingBox.boxName });
+                } else {
+                  setSelectedTarget(null);
+                }
+              }
+
+              await fetchPackingData();
+            } catch (err: any) {
+              FeedbackService.playError();
+              showToast({ message: err?.message || 'Palet silinemedi.', type: 'error' });
+            } finally {
+              setSubmitting(false);
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  // Koliyi Silme
+  const handleDeleteBox = (boxId: number, boxName: string) => {
+    Alert.alert(
+      'Koliyi Sil',
+      `"${boxName}" kalıcı olarak silinsin mi?`,
+      [
+        { text: 'Vazgeç', style: 'cancel' },
+        {
+          text: 'Koliyi Sil',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              setSubmitting(true);
+              FeedbackService.playLightImpact();
+              const targetReqId = resolveRealRequestId(requestId, orderId, rfqNo, boardData);
+              await deleteBox(boxId, targetReqId);
+              showToast({ message: `${boxName} silindi.`, type: 'success' });
+              FeedbackService.playSuccess();
+
+              if (selectedTarget?.type === 'box' && selectedTarget.id === boxId) {
+                const otherBox = boardData?.boxes?.find((b) => b.id !== boxId);
+                if (otherBox) {
+                  setSelectedTarget({ type: 'box', id: otherBox.id, name: otherBox.boxName });
+                } else {
+                  setSelectedTarget(null);
+                }
+              }
+
+              await fetchPackingData();
+            } catch (err: any) {
+              FeedbackService.playError();
+              showToast({ message: err?.message || 'Koli silinemedi.', type: 'error' });
+            } finally {
+              setSubmitting(false);
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  // Transfer Modalı Açma (Koli/Palet)
+  const handleOpenTransferModal = (
+    line: WMS_PackingLineVM,
+    source: any
+  ) => {
+    const sType: 'box' | 'pallet' = source?.type || (source?.vesselName ? 'pallet' : 'box');
+    const sId: number = source?.id || (sType === 'pallet' ? line.palletId : line.boxId) || 1;
+    const sName: string = source?.name || source?.boxName || source?.vesselName || (sType === 'pallet' ? `Palet-${sId}` : `Koli-${sId}`);
+
+    setItemToTransfer({
+      line,
+      sourceType: sType,
+      sourceId: sId,
+      sourceName: sName,
+      sourceBox: sType === 'box' ? source : undefined,
+    });
     setTransferQtyInput(String(line.qty || 1));
-    // Başlangıç hedef koli olarak listedeki ilk diğer koliyi seç
-    const otherBox = boardData?.boxes?.find((b) => b.id !== sourceBox.id);
-    setTransferTargetBoxId(otherBox ? otherBox.id : null);
+
+    // Başlangıç hedef seçimi: Koli ise ilk paleti, Palet ise ilk koliyi seç
+    let defaultTarget: { type: 'box' | 'pallet'; id: number; name: string } | null = null;
+    if (sType === 'box') {
+      const firstPallet = boardData?.pallets && boardData.pallets.length > 0 ? boardData.pallets[0] : null;
+      const otherBox = boardData?.boxes?.find((b) => b.id !== sId);
+      if (firstPallet) {
+        defaultTarget = { type: 'pallet', id: firstPallet.id, name: firstPallet.vesselName || `Palet-${firstPallet.id}` };
+      } else if (otherBox) {
+        defaultTarget = { type: 'box', id: otherBox.id, name: otherBox.boxName };
+      }
+    } else {
+      const firstBox = boardData?.boxes && boardData.boxes.length > 0 ? boardData.boxes[0] : null;
+      const otherPallet = boardData?.pallets?.find((p) => p.id !== sId);
+      if (firstBox) {
+        defaultTarget = { type: 'box', id: firstBox.id, name: firstBox.boxName };
+      } else if (otherPallet) {
+        defaultTarget = { type: 'pallet', id: otherPallet.id, name: otherPallet.vesselName || `Palet-${otherPallet.id}` };
+      }
+    }
+
+    setTransferTarget(defaultTarget);
+    setTransferTargetBoxId(defaultTarget?.type === 'box' ? defaultTarget.id : null);
+    setBoxDetailsModalVisible(false); // Android'de iç içe modal çakışmasını engelle
     setTransferModalVisible(true);
   };
 
-  // Koli İçi Transfer Gerçekleştirme
+  // Transfer Gerçekleştirme
   const handleExecuteTransfer = async () => {
     if (!itemToTransfer) return;
     const qtyToMove = parseFloat(transferQtyInput);
@@ -1872,12 +2390,15 @@ export function PackingBoardScreen() {
       showToast({ message: `Maksimum ${itemToTransfer.line.qty} adet taşıyabilirsiniz.`, type: 'error' });
       return;
     }
-    if (!transferTargetBoxId) {
-      showToast({ message: 'Lütfen hedef bir koli seçin veya yeni koli oluşturun.', type: 'error' });
+    const finalTarget =
+      transferTarget ||
+      (transferTargetBoxId ? { type: 'box' as const, id: transferTargetBoxId, name: `Koli-${transferTargetBoxId}` } : null);
+    if (!finalTarget) {
+      showToast({ message: 'Lütfen hedef bir koli veya palet seçin.', type: 'error' });
       return;
     }
-    if (transferTargetBoxId === itemToTransfer.sourceBox.id) {
-      showToast({ message: 'Hedef koli kaynak koli ile aynı olamaz.', type: 'error' });
+    if (finalTarget.type === itemToTransfer.sourceType && finalTarget.id === itemToTransfer.sourceId) {
+      showToast({ message: 'Hedef kaynak ile aynı olamaz.', type: 'error' });
       return;
     }
 
@@ -1885,28 +2406,38 @@ export function PackingBoardScreen() {
       setTransferring(true);
       FeedbackService.playLightImpact();
 
+      const targetReqId = resolveRealRequestId(requestId, orderId, rfqNo, boardData);
+
       await moveItemBetweenBoxes({
         lineId: itemToTransfer.line.id,
         orderDetailId: itemToTransfer.line.orderDetailId || 0,
-        sourceBoxId: itemToTransfer.sourceBox.id,
-        targetBoxId: transferTargetBoxId,
+        sourceType: itemToTransfer.sourceType,
+        sourceId: itemToTransfer.sourceId,
+        sourceBoxId: itemToTransfer.sourceType === 'box' ? itemToTransfer.sourceId : undefined,
+        sourcePalletId: itemToTransfer.sourceType === 'pallet' ? itemToTransfer.sourceId : undefined,
+        targetType: finalTarget.type,
+        targetId: finalTarget.id,
+        targetBoxId: finalTarget.type === 'box' ? finalTarget.id : undefined,
+        targetPalletId: finalTarget.type === 'pallet' ? finalTarget.id : undefined,
         qty: qtyToMove,
         totalInSource: itemToTransfer.line.qty,
         stockCode: itemToTransfer.line.stockCode,
         stockName: itemToTransfer.line.stockName,
         unit: itemToTransfer.line.unit,
+        requestId: targetReqId,
       });
 
       FeedbackService.playSuccess();
       showToast({
-        message: `${qtyToMove} adet ${itemToTransfer.line.stockName} başarıyla hedef koliye taşındı.`,
+        message: `${qtyToMove} adet ${itemToTransfer.line.stockName || 'ürün'} başarıyla ${finalTarget.name} hedefine taşındı.`,
         type: 'success',
       });
 
       setTransferModalVisible(false);
       setItemToTransfer(null);
-      setBoxDetailsModalVisible(false);
       await fetchPackingData();
+      setInspectingTarget({ type: finalTarget.type, id: finalTarget.id, name: finalTarget.name });
+      setBoxDetailsModalVisible(true); // Hedef koliyi anında ekranda göster
     } catch (err: any) {
       FeedbackService.playError();
       showToast({ message: err?.message || 'Transfer gerçekleştirilemedi.', type: 'error' });
@@ -1955,11 +2486,20 @@ export function PackingBoardScreen() {
     }
 
     return (
-      <View style={[styles.itemCard, { borderColor: cardBorderColor, backgroundColor: cardBgColor }]}>
+      <View style={{ paddingHorizontal: Spacing.marginMobile }}>
+        <View style={[styles.itemCard, { borderColor: cardBorderColor, backgroundColor: cardBgColor }]}>
         {/* Üst Bilgi Satırı: Stok Kodu, Raf ve Rozet */}
         <View style={styles.itemHeader}>
           <View style={styles.codeAndShelfRow}>
             <Text style={styles.stockCode}>{item.stockCode || 'KOD YOK'}</Text>
+            {!!(item.isSubstituted || item.substitutionStatus === 'Approved') && (
+              <View style={[styles.shelfTag, { backgroundColor: '#ECFDF5', borderColor: '#A7F3D0' }]}>
+                <CustomIcon name="check-decagram" size={12} color="#059669" />
+                <Text style={[styles.shelfTagBold, { color: '#065F46' }]}>
+                  Muadil Onaylandı
+                </Text>
+              </View>
+            )}
             {(() => {
               const hasShelf = !!(item.shelfAddress && item.shelfAddress.trim() && item.shelfAddress.trim() !== 'Tanımsız');
               const shelfVal = hasShelf ? item.shelfAddress!.trim() : 'Tanımsız';
@@ -1984,6 +2524,16 @@ export function PackingBoardScreen() {
         <View style={styles.productNamesContainer}>
           <Text style={styles.stockName}>{item.stockName}</Text>
 
+          {/* Muadil Ürün İse Asıl Talep Edilen Ürün Bilgisi */}
+          {!!(item.isSubstituted && item.originalStockCode) && (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 2, marginBottom: 4 }}>
+              <CustomIcon name="swap-horizontal" size={13} color="#059669" />
+              <Text style={{ fontSize: 12, color: '#065F46', fontWeight: '600' }}>
+                Asıl Talep: {item.originalStockCode}{item.originalStockName ? ` (${item.originalStockName})` : ''}
+              </Text>
+            </View>
+          )}
+
           {/* Türkçe Ürün Adı */}
           {!!item.stockNameTr && item.stockNameTr.trim().toLowerCase() !== item.stockName?.trim().toLowerCase() && (
             <View style={styles.trNameRow}>
@@ -1996,7 +2546,7 @@ export function PackingBoardScreen() {
             </View>
           )}
 
-          {/* Marka & Model Bilgisi */}
+          {/* Marka & Model Bilgisi & Barkod */}
           <View style={styles.brandModelRow}>
             {!!item.brand ? (
               <View style={styles.brandBadge}>
@@ -2021,6 +2571,14 @@ export function PackingBoardScreen() {
                 </Text>
               </View>
             )}
+            {!!item.barcode && (
+              <View style={[styles.brandBadge, { backgroundColor: '#F0FDF4', borderColor: '#BBF7D0' }]}>
+                <CustomIcon name="barcode" size={11} color="#059669" />
+                <Text style={[styles.brandBadgeText, { color: '#166534' }]} numberOfLines={1}>
+                  Barkod: {item.barcode}
+                </Text>
+              </View>
+            )}
           </View>
 
           {/* Satılan Ürün Maliyeti ve Satış Fiyatı */}
@@ -2030,8 +2588,8 @@ export function PackingBoardScreen() {
               <Text style={styles.costBadgeLabel}>Maliyet: </Text>
               <Text style={styles.costBadgeValue}>
                 {item.purchasePrice !== undefined && item.purchasePrice > 0
-                  ? `${Number(item.purchasePrice).toFixed(2)} ${item.currency || 'EUR'}`
-                  : '0.00 ' + (item.currency || 'EUR')}
+                  ? `${Number(item.purchasePrice).toFixed(2)} ${item.purchaseCurrency || item.currency || 'EUR'}`
+                  : '0.00 ' + (item.purchaseCurrency || item.currency || 'EUR')}
               </Text>
             </View>
             <View style={styles.priceBadge}>
@@ -2093,12 +2651,12 @@ export function PackingBoardScreen() {
                   <CustomIcon name="trash-can-outline" size={16} color={Colors.error} />
                 </TouchableOpacity>
               </View>
-            ) : isGemini ? (
+            ) : isOwnWarehouse ? (
               <View style={styles.geminiQtyWrapper}>
                 <TouchableOpacity
                   style={styles.geminiQtyBadge}
                   onPress={() => {
-                    showToast({ message: 'Gemini ürünleri için lütfen barkod okutun.', type: 'info' });
+                    showToast({ message: 'Depo ürünleri için lütfen barkod okutun.', type: 'info' });
                   }}
                   activeOpacity={0.8}
                 >
@@ -2237,7 +2795,7 @@ export function PackingBoardScreen() {
             </View>
           ) : (
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
-              {isGemini ? (
+              {isOwnWarehouse ? (
                 <TouchableOpacity
                   style={[styles.geminiScanPromptBtn, { flex: 1 }]}
                   onPress={() => setShowCameraScanner(true)}
@@ -2264,7 +2822,6 @@ export function PackingBoardScreen() {
                   </Text>
                 </TouchableOpacity>
               )}
-
               {/* Muadil Ürün Öner / Talep Et Butonu */}
               <TouchableOpacity
                 style={styles.substituteActionBtn}
@@ -2278,266 +2835,321 @@ export function PackingBoardScreen() {
           )}
         </View>
       </View>
-    );
-  };
+    </View>
+  );
+};
 
-  return (
-    <View style={styles.container}>
-      <TopAppBar
-        title={documentNo ? `Paketleme: ${documentNo}` : 'Koli & Palet Paketleme'}
-        onBack={() => navigation.goBack()}
-        showBack={true}
-        actionIcon="trash-can-outline"
-        onAction={handleResetAll}
-      />
+  // Üst Bilgi Kartı ve Araç Çubuğu (Sayfa ile birlikte komple yukarı kayar)
+  const renderHeaderContent = () => (
+    <View style={styles.headerCard}>
+      {/* Depocu / Operatör Seçici (Model 2) */}
+      <OperatorBadge style={{ marginBottom: Spacing.sm }} />
 
-      {/* Üst Bilgi Kartı */}
-      <View style={styles.headerCard}>
-        {/* Depocu / Operatör Seçici (Model 2) */}
-        <OperatorBadge style={{ marginBottom: Spacing.sm }} />
-
-        <View style={styles.headerTop}>
-          <View style={styles.supplierBadge}>
-            <CustomIcon name="storefront" size={16} color={Colors.primary} />
-            <Text style={styles.supplierText} numberOfLines={1}>
-              {supplierName || partnerName || 'Tedarikçi'}
-            </Text>
-          </View>
-          <Badge
-            label={!isReceiptDone ? 'MAL KABUL BEKLİYOR' : isAllComplete ? 'TAMAMLANDI' : 'PAKETLEME BEKLİYOR'}
-            type={!isReceiptDone ? 'warning' : isAllComplete ? 'success' : 'primary'}
-            icon={!isReceiptDone ? 'lock-outline' : isAllComplete ? 'check-circle' : 'package-variant'}
-          />
+      <View style={styles.headerTop}>
+        <View style={styles.supplierBadge}>
+          <CustomIcon name="storefront" size={16} color={Colors.primary} />
+          <Text style={styles.supplierText} numberOfLines={1}>
+            {supplierName || partnerName || 'Tedarikçi'}
+          </Text>
         </View>
+        <Badge
+          label={!isReceiptDone ? 'MAL KABUL BEKLİYOR' : isAllComplete ? 'TAMAMLANDI' : 'PAKETLEME BEKLİYOR'}
+          type={!isReceiptDone ? 'warning' : isAllComplete ? 'success' : 'primary'}
+          icon={!isReceiptDone ? 'lock-outline' : isAllComplete ? 'check-circle' : 'package-variant'}
+        />
+      </View>
 
-        {/* Gemi & RFQ Bilgisi */}
-        {(vesselName || rfqNo) ? (
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-            {vesselName ? (
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                <CustomIcon name="ship" size={14} color={Colors.primary} />
-                <Text style={{ ...Typography.bodySm, color: Colors.primary, fontWeight: '600' }} numberOfLines={1}>
-                  {vesselName}
-                </Text>
-              </View>
-            ) : null}
-            {rfqNo ? (
-              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                <CustomIcon name="clipboard-list-outline" size={14} color={Colors.outline} />
-                <Text style={{ ...Typography.bodySm, fontWeight: '600', color: Colors.onSurface }}>
-                  {rfqNo}
-                </Text>
-              </View>
-            ) : null}
-          </View>
-        ) : null}
-
-        {/* MAL KABUL BEKLİYOR UYARISI VE GEÇİŞ BUTONU */}
-        {!isReceiptDone && (
-          <View style={styles.receiptWarningBanner}>
-            <View style={styles.receiptWarningHeader}>
-              <CustomIcon name="alert-circle-outline" size={20} color="#B45309" />
-              <View style={{ flex: 1 }}>
-                <Text style={styles.receiptWarningTitle}>Mal Kabul Bekleniyor</Text>
-                <Text style={styles.receiptWarningDesc}>
-                  Bu sipariş henüz mal kabulden geçmemiştir. Ürünleri paketleyebilmek için önce mal kabul işlemini tamamlayınız.
-                </Text>
-              </View>
+      {/* Gemi & RFQ Bilgisi */}
+      {(vesselName || rfqNo) ? (
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+          {vesselName ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <CustomIcon name="ship" size={14} color={Colors.primary} />
+              <Text style={{ ...Typography.bodySm, color: Colors.primary, fontWeight: '600' }} numberOfLines={1}>
+                {vesselName}
+              </Text>
             </View>
-            <TouchableOpacity
-              style={styles.receiptGoBtn}
-              onPress={() => {
-                navigation.navigate('ReceivingStack', {
-                  screen: 'OrderDetail',
-                  params: {
-                    orderId: Number(orderId || requestId),
-                    supplierId: Number(supplierId),
-                    supplierName,
-                    documentNo,
-                    partnerName,
-                    rfqNo,
-                    vesselName,
-                  },
-                });
-              }}
-              activeOpacity={0.8}
-            >
-              <CustomIcon name="truck-check-outline" size={16} color="#fff" />
-              <Text style={styles.receiptGoBtnText}>Mal Kabul Ekranına Git</Text>
-              <CustomIcon name="chevron-right" size={16} color="#fff" />
-            </TouchableOpacity>
-          </View>
-        )}
+          ) : null}
+          {rfqNo ? (
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+              <CustomIcon name="clipboard-list-outline" size={14} color={Colors.outline} />
+              <Text style={{ ...Typography.bodySm, fontWeight: '600', color: Colors.onSurface }}>
+                {rfqNo}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+      ) : null}
 
-        {isAllComplete ? (
-          <View style={styles.allCompleteBanner}>
-            <CustomIcon name="check-decagram" size={18} color="#047857" />
-            <Text style={styles.allCompleteText}>
-              Bu tedarikçinin tüm ürünleri paketlenmiştir ({totalOrdered} Adet).
-            </Text>
+      {/* MAL KABUL BEKLİYOR UYARISI VE GEÇİŞ BUTONU */}
+      {!isReceiptDone && (
+        <View style={styles.receiptWarningBanner}>
+          <View style={styles.receiptWarningHeader}>
+            <CustomIcon name="alert-circle-outline" size={20} color="#B45309" />
+            <View style={{ flex: 1 }}>
+              <Text style={styles.receiptWarningTitle}>Mal Kabul Bekleniyor</Text>
+              <Text style={styles.receiptWarningDesc}>
+                Bu sipariş henüz mal kabulden geçmemiştir. Ürünleri paketleyebilmek için önce mal kabul işlemini tamamlayınız.
+              </Text>
+            </View>
           </View>
-        ) : null}
-
-        {/* Hedef Koli / Palet Seçici */}
-        <View style={styles.targetRow}>
           <TouchableOpacity
-            style={styles.targetSelectorBtn}
-            onPress={() => setTargetModalVisible(true)}
-            activeOpacity={0.7}
+            style={styles.receiptGoBtn}
+            onPress={() => {
+              navigation.navigate('ReceivingStack', {
+                screen: 'OrderDetail',
+                params: {
+                  orderId: Number(orderId || requestId),
+                  supplierId: Number(supplierId),
+                  supplierName,
+                  documentNo,
+                  partnerName,
+                  rfqNo,
+                  vesselName,
+                },
+              });
+            }}
+            activeOpacity={0.8}
           >
-            <CustomIcon
-              name={selectedTarget?.type === 'pallet' ? 'truck-delivery-outline' : 'package-variant-closed'}
-              size={18}
-              color={Colors.primary}
-            />
-            <Text style={styles.targetSelectorText} numberOfLines={1}>
-              Hedef: <Text style={{ fontWeight: 'bold', color: Colors.primary }}>{selectedTarget?.name || 'Koli Seçin'}</Text>
-            </Text>
-            <CustomIcon name="chevron-down" size={18} color={Colors.outline} />
+            <CustomIcon name="truck-check-outline" size={16} color="#fff" />
+            <Text style={styles.receiptGoBtnText}>Mal Kabul Ekranına Git</Text>
+            <CustomIcon name="chevron-right" size={16} color="#fff" />
           </TouchableOpacity>
-
-          <View style={styles.quickTargetActions}>
-            <TouchableOpacity
-              style={[styles.inspectBoxesBtn, { backgroundColor: '#4338CA' }]}
-              onPress={() => {
-                const b = boardData?.boxes?.find((x) => x.id === selectedTarget?.id) || boardData?.boxes?.[0] || null;
-                setInspectingBox(b);
-                setBoxDetailsModalVisible(true);
-              }}
-              activeOpacity={0.7}
-            >
-              <CustomIcon name="package-variant" size={13} color="#fff" />
-              <Text style={styles.newBoxBtnText}>İçerik / Taşı</Text>
-            </TouchableOpacity>
-
-            {selectedTarget && (
-              <TouchableOpacity
-                style={styles.printTargetBtn}
-                onPress={handleDirectPrintBox}
-                activeOpacity={0.7}
-              >
-                <CustomIcon name="printer" size={13} color="#fff" />
-                <Text style={styles.newBoxBtnText}>Yazdır</Text>
-              </TouchableOpacity>
-            )}
-
-            <TouchableOpacity
-              style={styles.newBoxBtn}
-              onPress={() => {
-                setNewBoxNameInput(`Koli-${(boardData?.boxes?.length || 0) + 1}`);
-                setNewBoxModalVisible(true);
-              }}
-              activeOpacity={0.7}
-            >
-              <CustomIcon name="plus" size={14} color="#fff" />
-              <Text style={styles.newBoxBtnText}>Koli</Text>
-            </TouchableOpacity>
-
-            <TouchableOpacity
-              style={styles.newPalletBtn}
-              onPress={() => {
-                setNewPalletNameInput(`Palet-${(boardData?.pallets?.length || 0) + 1}`);
-                setNewPalletModalVisible(true);
-              }}
-              activeOpacity={0.7}
-            >
-              <CustomIcon name="plus" size={14} color="#fff" />
-              <Text style={styles.newBoxBtnText}>Palet</Text>
-            </TouchableOpacity>
-          </View>
         </View>
+      )}
 
-        {/* Gemini Depo Mal Çıkış Bilgisi */}
-        {isGemini && !isAllComplete && (
-          <View style={styles.geminiWarningBadge}>
-            <CustomIcon name="information-outline" size={16} color="#B45309" />
-            <Text style={styles.geminiWarningText}>
-              Depo ürünleri için barkod okutabilir veya satırlara tıklayarak miktar girebilirsiniz.
-            </Text>
-          </View>
-        )}
-
-        {/* İstatistikler (Kalem ve Toplam) */}
-        <View style={styles.statsRow}>
-          <View style={styles.statBox}>
-            <Text style={styles.statLabel}>Kalem</Text>
-            <Text style={styles.statValue}>
-              {completedLinesCount} / {lines.length} Kalem
-            </Text>
-          </View>
-          <View style={styles.statDivider} />
-          <View style={styles.statBox}>
-            <Text style={styles.statLabel}>Toplam</Text>
-            <Text style={styles.statValue}>
-              {totalReceived} / {totalOrdered} Adet
-            </Text>
-          </View>
+      {isAllComplete ? (
+        <View style={styles.allCompleteBanner}>
+          <CustomIcon name="check-decagram" size={18} color="#047857" />
+          <Text style={styles.allCompleteText}>
+            Bu tedarikçinin tüm ürünleri paketlenmiştir ({totalOrdered} Adet).
+          </Text>
         </View>
+      ) : null}
 
-        {/* Hızlı Aksiyon: Tümünü Sipariş Kadar Doldur */}
-        {!isAllComplete && (
-          <View style={styles.quickActionRow}>
-            <TouchableOpacity
-              style={styles.bulkFillBtn}
-              onPress={handleFillAll}
-              activeOpacity={0.8}
+      {/* HEDEF SEÇİCİ VE YÖNETİM ALANI */}
+      <View style={styles.targetSection}>
+        {/* Üst Satır: Aktif Hedef Kartı (Geniş, Net, Basılınca Seçici Modalı Açar) */}
+        <TouchableOpacity
+          style={[
+            styles.targetSelectorCard,
+            selectedTarget?.type === 'pallet' ? styles.targetSelectorCardPallet : styles.targetSelectorCardBox,
+          ]}
+          onPress={() => setTargetModalVisible(true)}
+          activeOpacity={0.75}
+        >
+          <View style={styles.targetCardLeft}>
+            <View
+              style={[
+                styles.targetTypeIconBox,
+                selectedTarget?.type === 'pallet'
+                  ? { backgroundColor: '#EDE9FE' }
+                  : { backgroundColor: '#E0F2FE' },
+              ]}
             >
               <CustomIcon
-                name="clipboard-check-outline"
-                size={16}
-                color={Colors.onSecondaryContainer}
+                name={selectedTarget?.type === 'pallet' ? 'truck-delivery' : 'package-variant-closed'}
+                size={20}
+                color={selectedTarget?.type === 'pallet' ? '#7C3AED' : Colors.primary}
               />
-              <Text style={styles.bulkFillText}>
-                Tümünü Sipariş Kadar Doldur
+            </View>
+            <View style={styles.targetTextGroup}>
+              <Text
+                style={[
+                  styles.targetTypeBadgeText,
+                  selectedTarget?.type === 'pallet' ? { color: '#7C3AED' } : { color: Colors.primary },
+                ]}
+              >
+                {selectedTarget?.type === 'pallet' ? 'HEDEF: PALET (DİREKT PALETE)' : 'HEDEF: KOLİ'}
               </Text>
-            </TouchableOpacity>
+              <Text style={styles.targetNameText} numberOfLines={1}>
+                {selectedTarget?.name || 'Hedef Koli / Palet Seçin'}
+              </Text>
+            </View>
           </View>
-        )}
 
+          <View style={styles.targetChangeBadge}>
+            <Text style={styles.targetChangeBadgeText}>Değiştir</Text>
+            <CustomIcon name="chevron-down" size={16} color={Colors.outline} />
+          </View>
+        </TouchableOpacity>
 
-        {/* Barkod Okuma Satırı */}
-        <View style={styles.scanRow}>
-          <TextInput
-            style={styles.barcodeInput}
-            placeholder={
-              selectedTarget?.type === 'pallet'
-                ? 'Koli QR / Ürün barkodu okutun...'
-                : 'Ürün barkodunu okutun veya yazın...'
-            }
-            placeholderTextColor={Colors.outline}
-            value={barcode}
-            onChangeText={setBarcode}
-            onSubmitEditing={() => {
-              if (barcode.trim()) {
-                handleScan(barcode.trim());
-                setBarcode('');
+        {/* Alt Satır: Hızlı Aksiyon Butonları (İçerik/Taşı, Yazdır, + Koli, + Palet) */}
+        <View style={styles.targetActionsGrid}>
+          <TouchableOpacity
+            style={[styles.targetActionTile, { backgroundColor: '#4338CA' }]}
+            onPress={() => {
+              const initialTarget =
+                selectedTarget ||
+                (boardData?.boxes?.[0]
+                  ? { type: 'box', id: boardData.boxes[0].id, name: boardData.boxes[0].boxName }
+                  : null) ||
+                (boardData?.pallets?.[0]
+                  ? { type: 'pallet', id: boardData.pallets[0].id, name: boardData.pallets[0].vesselName || 'Palet-1' }
+                  : null);
+              if (initialTarget) {
+                setInspectingTarget(initialTarget);
+                if (initialTarget.type === 'box') {
+                  const b = boardData?.boxes?.find((x) => x.id === initialTarget.id) || boardData?.boxes?.[0] || null;
+                  setInspectingBox(b);
+                }
+                setBoxDetailsModalVisible(true);
+              } else {
+                showToast({ message: 'Henüz koli veya palet bulunmuyor.', type: 'info' });
               }
             }}
-            returnKeyType="search"
-            showSoftInputOnFocus={true}
-          />
-
-          <TouchableOpacity
-            style={styles.cameraBtn}
-            onPress={() => setShowCameraScanner(true)}
-            activeOpacity={0.7}
+            activeOpacity={0.75}
           >
-            <CustomIcon name="camera" size={20} color={Colors.onSecondaryContainer} />
+            <CustomIcon name="package-variant" size={14} color="#fff" />
+            <Text style={styles.targetActionTileText}>İçerik / Taşı</Text>
           </TouchableOpacity>
 
           <TouchableOpacity
-            style={styles.scanSubmitBtn}
-            onPress={() => {
-              if (barcode.trim()) {
-                handleScan(barcode.trim());
-                setBarcode('');
-              }
-            }}
-            activeOpacity={0.7}
+            style={[styles.targetActionTile, { backgroundColor: '#059669' }]}
+            onPress={handleDirectPrintBox}
+            activeOpacity={0.75}
           >
-            <CustomIcon name="barcode-scan" size={20} color={Colors.onPrimary} />
+            <CustomIcon name="printer" size={14} color="#fff" />
+            <Text style={styles.targetActionTileText}>Yazdır</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.targetActionTile, { backgroundColor: Colors.primary }]}
+            onPress={() => {
+              setNewBoxNameInput(`Koli-${(boardData?.boxes?.length || 0) + 1}`);
+              setNewBoxModalVisible(true);
+            }}
+            activeOpacity={0.75}
+          >
+            <CustomIcon name="plus" size={14} color="#fff" />
+            <Text style={styles.targetActionTileText}>+ Koli</Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.targetActionTile, { backgroundColor: '#7C3AED' }]}
+            onPress={() => {
+              setNewPalletNameInput(`Palet-${(boardData?.pallets?.length || 0) + 1}`);
+              setNewPalletModalVisible(true);
+            }}
+            activeOpacity={0.75}
+          >
+            <CustomIcon name="plus" size={14} color="#fff" />
+            <Text style={styles.targetActionTileText}>+ Palet</Text>
           </TouchableOpacity>
         </View>
+
+        {/* Özel Aksiyon: Kolileri Palete Yükleme Modu Butonu */}
+        <TouchableOpacity
+          style={styles.palletConsolidateActionBtn}
+          onPress={openPalletConsolidation}
+          activeOpacity={0.8}
+        >
+          <View style={styles.palletConsolidateActionBtnLeft}>
+            <View style={styles.palletConsolidateIconBox}>
+              <CustomIcon name="dolly" size={18} color="#7C3AED" />
+            </View>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.palletConsolidateActionBtnTitle}>
+                📦 Kolileri Palete Yükle (Barkodla)
+              </Text>
+              <Text style={styles.palletConsolidateActionBtnSub}>
+                Koli QR okutarak palete ekleyin • {unassignedBoxes.length} açıkta koli
+              </Text>
+            </View>
+          </View>
+          <CustomIcon name="chevron-right" size={18} color="#7C3AED" />
+        </TouchableOpacity>
+      </View>
+
+      {/* Depo Mal Çıkış Bilgisi */}
+      {isOwnWarehouse && !isAllComplete && (
+        <View style={styles.geminiWarningBadge}>
+          <CustomIcon name="information-outline" size={16} color="#B45309" />
+          <Text style={styles.geminiWarningText}>
+            Depo ürünleri için barkod okutabilir veya satırlara tıklayarak miktar girebilirsiniz.
+          </Text>
+        </View>
+      )}
+
+      {/* İstatistikler (Kalem ve Toplam) */}
+      <View style={styles.statsRow}>
+        <View style={styles.statBox}>
+          <Text style={styles.statLabel}>Kalem</Text>
+          <Text style={styles.statValue}>
+            {completedLinesCount} / {lines.length} Kalem
+          </Text>
+        </View>
+        <View style={styles.statDivider} />
+        <View style={styles.statBox}>
+          <Text style={styles.statLabel}>Toplam</Text>
+          <Text style={styles.statValue}>
+            {totalReceived} / {totalOrdered} Adet
+          </Text>
+        </View>
+      </View>
+
+      {/* Hızlı Aksiyon: Tümünü Sipariş Kadar Doldur */}
+      {!isAllComplete && (
+        <View style={styles.quickActionRow}>
+          <TouchableOpacity
+            style={styles.bulkFillBtn}
+            onPress={handleFillAll}
+            activeOpacity={0.8}
+          >
+            <CustomIcon
+              name="clipboard-check-outline"
+              size={16}
+              color={Colors.onSecondaryContainer}
+            />
+            <Text style={styles.bulkFillText}>
+              Tümünü Sipariş Kadar Doldur
+            </Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* Barkod Okuma Satırı */}
+      <View style={styles.scanRow}>
+        <TextInput
+          style={styles.barcodeInput}
+          placeholder={
+            selectedTarget?.type === 'pallet'
+              ? 'Koli QR / Ürün barkodu okutun...'
+              : 'Ürün barkodunu okutun veya yazın...'
+          }
+          placeholderTextColor={Colors.outline}
+          value={barcode}
+          onChangeText={setBarcode}
+          onSubmitEditing={() => {
+            if (barcode.trim()) {
+              handleScan(barcode.trim());
+              setBarcode('');
+            }
+          }}
+          returnKeyType="search"
+          showSoftInputOnFocus={true}
+        />
+
+        <TouchableOpacity
+          style={styles.cameraBtn}
+          onPress={() => setShowCameraScanner(true)}
+          activeOpacity={0.7}
+        >
+          <CustomIcon name="camera" size={20} color={Colors.onSecondaryContainer} />
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.scanSubmitBtn}
+          onPress={() => {
+            if (barcode.trim()) {
+              handleScan(barcode.trim());
+              setBarcode('');
+            }
+          }}
+          activeOpacity={0.7}
+        >
+          <CustomIcon name="barcode-scan" size={20} color={Colors.onPrimary} />
+        </TouchableOpacity>
       </View>
 
       {/* PALET KONSOLİDASYON SEKMESİ (SADECE HEDEF PALETKEN GÖSTERİLİR) */}
@@ -2584,14 +3196,27 @@ export function PackingBoardScreen() {
           </TouchableOpacity>
         </View>
       )}
+    </View>
+  );
+
+  return (
+    <View style={styles.container}>
+      <TopAppBar
+        title={documentNo ? `Paketleme: ${documentNo}` : 'Koli & Palet Paketleme'}
+        onBack={() => navigation.goBack()}
+        showBack={true}
+        actionIcon="trash-can-outline"
+        onAction={handleResetAll}
+      />
 
       {/* ANA İÇERİK ALANI */}
       {selectedTarget?.type === 'pallet' && palletTab === 'boxes' ? (
         /* PALETLEME & KONSOLİDASYON GÖRÜNÜMÜ */
         <ScrollView
           style={styles.palletBoxesScroll}
-          contentContainerStyle={styles.palletBoxesScrollContent}
+          contentContainerStyle={[styles.palletBoxesScrollContent, { paddingBottom: 110 }]}
           showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
@@ -2600,6 +3225,8 @@ export function PackingBoardScreen() {
             />
           }
         >
+          {renderHeaderContent()}
+
           {/* Palet Özet Kartı */}
           <View style={styles.palletSummaryCard}>
             <View style={styles.palletSummaryHeader}>
@@ -2641,12 +3268,71 @@ export function PackingBoardScreen() {
             </View>
           </View>
 
-          {/* QR Okutma Rehberi / İpucu Kutusu */}
-          <View style={styles.palletScanBanner}>
-            <CustomIcon name="barcode-scan" size={20} color="#1D4ED8" />
-            <Text style={styles.palletScanBannerText}>
-              Koli üzerindeki QR kodu kamerayla veya lazerle okuttuğunuzda koli doğrudan bu palete eklenir.
-            </Text>
+          {/* Seri Koli Okutma: Son Eklenen Koli Rozeti */}
+          {lastScannedBox && (Date.now() - lastScannedBox.timestamp < 30000) ? (
+            <View style={styles.lastScannedBoxBanner}>
+              <View style={styles.lastScannedBoxIcon}>
+                <CustomIcon name="check-circle" size={22} color="#059669" />
+              </View>
+              <View style={{ flex: 1 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <Text style={styles.lastScannedBoxTitle}>
+                    ✓ {lastScannedBox.name} Palete Eklendi
+                  </Text>
+                  <Text style={{ fontSize: 10, color: '#059669', fontWeight: 'bold' }}>BAŞARILI</Text>
+                </View>
+                <Text style={styles.lastScannedBoxSub}>
+                  {lastScannedBox.palletName} paletine konsolide edildi ({lastScannedBox.itemCount} Kalem{lastScannedBox.grossWeight ? ` • ${lastScannedBox.grossWeight} kg` : ''}).
+                </Text>
+              </View>
+            </View>
+          ) : null}
+
+          {/* PALETE KOLİ OKUTMA ÇUBUĞU (SERİ OKUTMA İSTASYONU) */}
+          <View style={styles.palletInlineScanBox}>
+            <View style={styles.palletInlineScanHeader}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                <CustomIcon name="barcode-scan" size={16} color="#7C3AED" />
+                <Text style={styles.palletInlineScanTitle}>Koli Barkodu / QR Okutun</Text>
+              </View>
+              <Text style={styles.palletInlineScanHint}>El terminali lazeri veya kamera ile seri okutun</Text>
+            </View>
+            <View style={styles.palletInlineScanInputRow}>
+              <TextInput
+                style={styles.palletInlineBarcodeInput}
+                placeholder="Koli barkodu veya QR okutun (örn: BOX-1)..."
+                placeholderTextColor={Colors.outline}
+                value={palletConsolidateBarcode}
+                onChangeText={setPalletConsolidateBarcode}
+                onSubmitEditing={() => {
+                  if (palletConsolidateBarcode.trim()) {
+                    handleScanBoxForPallet(palletConsolidateBarcode.trim());
+                    setPalletConsolidateBarcode('');
+                  }
+                }}
+                returnKeyType="search"
+                showSoftInputOnFocus={true}
+              />
+              <TouchableOpacity
+                style={styles.palletInlineCameraBtn}
+                onPress={() => setShowCameraScanner(true)}
+                activeOpacity={0.7}
+              >
+                <CustomIcon name="camera" size={20} color="#7C3AED" />
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.palletInlineScanSubmitBtn}
+                onPress={() => {
+                  if (palletConsolidateBarcode.trim()) {
+                    handleScanBoxForPallet(palletConsolidateBarcode.trim());
+                    setPalletConsolidateBarcode('');
+                  }
+                }}
+                activeOpacity={0.7}
+              >
+                <CustomIcon name="plus" size={20} color="#fff" />
+              </TouchableOpacity>
+            </View>
           </View>
 
           {/* BU PALETTEKİ KOLİLER LİSTESİ */}
@@ -2765,9 +3451,11 @@ export function PackingBoardScreen() {
           data={lines}
           renderItem={renderItem}
           keyExtractor={(item) => String(item.id)}
-          contentContainerStyle={styles.listContent}
+          ListHeaderComponent={renderHeaderContent}
+          contentContainerStyle={[styles.listContent, { paddingBottom: 110 }]}
           ItemSeparatorComponent={() => <View style={{ height: Spacing.sm }} />}
           showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
           refreshControl={
             <RefreshControl
               refreshing={refreshing}
@@ -2902,27 +3590,38 @@ export function PackingBoardScreen() {
                       ) : null}
                     </TouchableOpacity>
 
-                    {/* Koli İçerik ve Taşıma Butonu */}
-                    <TouchableOpacity
-                      style={styles.modalRowDetailsBtn}
-                      onPress={() => {
-                        setTargetModalVisible(false);
-                        setInspectingBox(b);
-                        setBoxDetailsModalVisible(true);
-                      }}
-                      activeOpacity={0.7}
-                    >
-                      <CustomIcon name="format-list-bulleted" size={14} color={Colors.primary} />
-                      <Text style={styles.modalRowDetailsBtnText}>İçerik</Text>
-                    </TouchableOpacity>
+                    {/* Koli İçerik, Yazdır ve Sil Butonları */}
+                    <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}>
+                      <TouchableOpacity
+                        style={styles.modalRowDetailsBtn}
+                        onPress={() => {
+                          setTargetModalVisible(false);
+                          setInspectingTarget({ type: 'box', id: b.id, name: b.boxName });
+                          setInspectingBox(b);
+                          setBoxDetailsModalVisible(true);
+                        }}
+                        activeOpacity={0.7}
+                      >
+                        <CustomIcon name="format-list-bulleted" size={14} color={Colors.primary} />
+                        <Text style={styles.modalRowDetailsBtnText}>İçerik</Text>
+                      </TouchableOpacity>
 
-                    <TouchableOpacity
-                      style={styles.modalRowPrintBtn}
-                      onPress={() => handlePrintSpecificTarget('box', b.id, b.boxName)}
-                      activeOpacity={0.7}
-                    >
-                      <CustomIcon name="printer" size={16} color={Colors.primary} />
-                    </TouchableOpacity>
+                      <TouchableOpacity
+                        style={styles.modalRowPrintBtn}
+                        onPress={() => handlePrintSpecificTarget('box', b.id, b.boxName)}
+                        activeOpacity={0.7}
+                      >
+                        <CustomIcon name="printer" size={16} color={Colors.primary} />
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={[styles.modalRowPrintBtn, { backgroundColor: '#fee2e2', borderColor: '#fca5a5' }]}
+                        onPress={() => handleDeleteBox(b.id, b.boxName)}
+                        activeOpacity={0.7}
+                      >
+                        <CustomIcon name="trash-can-outline" size={16} color="#ef4444" />
+                      </TouchableOpacity>
+                    </View>
                   </View>
                 ))
               ) : (
@@ -2973,13 +3672,37 @@ export function PackingBoardScreen() {
                         ) : null}
                       </TouchableOpacity>
 
-                      <TouchableOpacity
-                        style={styles.modalRowPrintBtn}
-                        onPress={() => handlePrintSpecificTarget('pallet', p.id, pName)}
-                        activeOpacity={0.7}
-                      >
-                        <CustomIcon name="printer" size={16} color={Colors.primary} />
-                      </TouchableOpacity>
+                      {/* Palet İçerik, Yazdır ve Sil Butonları */}
+                      <View style={{ flexDirection: 'row', gap: 6, alignItems: 'center' }}>
+                        <TouchableOpacity
+                          style={styles.modalRowDetailsBtn}
+                          onPress={() => {
+                            setTargetModalVisible(false);
+                            setInspectingTarget({ type: 'pallet', id: p.id, name: pName });
+                            setBoxDetailsModalVisible(true);
+                          }}
+                          activeOpacity={0.7}
+                        >
+                          <CustomIcon name="format-list-bulleted" size={14} color="#7C3AED" />
+                          <Text style={[styles.modalRowDetailsBtnText, { color: '#7C3AED' }]}>İçerik</Text>
+                        </TouchableOpacity>
+
+                        <TouchableOpacity
+                          style={styles.modalRowPrintBtn}
+                          onPress={() => handlePrintSpecificTarget('pallet', p.id, pName)}
+                          activeOpacity={0.7}
+                        >
+                          <CustomIcon name="printer" size={16} color={Colors.primary} />
+                        </TouchableOpacity>
+
+                        <TouchableOpacity
+                          style={[styles.modalRowPrintBtn, { backgroundColor: '#fee2e2', borderColor: '#fca5a5' }]}
+                          onPress={() => handleDeletePallet(p.id, pName)}
+                          activeOpacity={0.7}
+                        >
+                          <CustomIcon name="trash-can-outline" size={16} color="#ef4444" />
+                        </TouchableOpacity>
+                      </View>
                     </View>
                   );
                 })
@@ -3245,7 +3968,7 @@ export function PackingBoardScreen() {
         </View>
       </Modal>
 
-      {/* KOLİ İÇERİĞİ VE YÖNETİM MODALI */}
+      {/* KOLİ / PALET İÇERİĞİ VE YÖNETİM MODALI */}
       <Modal
         visible={boxDetailsModalVisible}
         transparent
@@ -3256,10 +3979,19 @@ export function PackingBoardScreen() {
           <View style={[styles.modalCard, { maxHeight: '85%' }]}>
             <View style={styles.boxModalHeader}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
-                <CustomIcon name="package-variant-closed" size={20} color={Colors.primary} />
-                <Text style={styles.modalTitle} numberOfLines={1}>
-                  {inspectingBox?.boxName || 'Koli İçeriği'}
-                </Text>
+                <CustomIcon
+                  name={inspectingTarget?.type === 'pallet' ? 'truck-delivery' : 'package-variant-closed'}
+                  size={20}
+                  color={inspectingTarget?.type === 'pallet' ? '#7C3AED' : Colors.primary}
+                />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.modalTitle} numberOfLines={1}>
+                    {inspectingTarget?.name || (inspectingTarget?.type === 'pallet' ? 'Palet İçeriği' : 'Koli İçeriği')}
+                  </Text>
+                  <Text style={{ fontSize: 11, color: Colors.outline }}>
+                    {inspectingTarget?.type === 'pallet' ? 'Palet Dökme Ürünleri ve Kolileri' : 'Koli Kalemleri'}
+                  </Text>
+                </View>
               </View>
               <TouchableOpacity
                 onPress={() => setBoxDetailsModalVisible(false)}
@@ -3270,38 +4002,88 @@ export function PackingBoardScreen() {
               </TouchableOpacity>
             </View>
 
-            {/* Koli Değiştirme Sekmeleri */}
-            {boardData?.boxes && boardData.boxes.length > 1 && (
+            {/* Koli / Palet Değiştirme Sekmeleri */}
+            {((boardData?.boxes && boardData.boxes.length > 0) || (boardData?.pallets && boardData.pallets.length > 0)) && (
               <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.boxTabsScroll}>
-                {boardData.boxes.map((b) => (
-                  <TouchableOpacity
-                    key={`tab-box-${b.id}`}
-                    style={[styles.boxTabPill, inspectingBox?.id === b.id && styles.activeBoxTabPill]}
-                    onPress={() => setInspectingBox(b)}
-                    activeOpacity={0.7}
-                  >
-                    <Text style={[styles.boxTabPillText, inspectingBox?.id === b.id && styles.activeBoxTabPillText]}>
-                      {b.boxName} ({(b.lines?.length || b.items?.length || 0)})
-                    </Text>
-                  </TouchableOpacity>
-                ))}
+                {(boardData?.boxes || []).map((b) => {
+                  const isCur = inspectingTarget?.type === 'box' && inspectingTarget?.id === b.id;
+                  const count = (b.lines?.length || b.items?.length || 0);
+                  return (
+                    <TouchableOpacity
+                      key={`tab-box-${b.id}`}
+                      style={[styles.boxTabPill, isCur && styles.activeBoxTabPill]}
+                      onPress={() => {
+                        setInspectingTarget({ type: 'box', id: b.id, name: b.boxName });
+                        setInspectingBox(b);
+                      }}
+                      activeOpacity={0.7}
+                    >
+                      <CustomIcon name="package-variant-closed" size={13} color={isCur ? '#fff' : Colors.outline} />
+                      <Text style={[styles.boxTabPillText, isCur && styles.activeBoxTabPillText]}>
+                        {b.boxName} ({count})
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+                {(boardData?.pallets || []).map((p) => {
+                  const isCur = inspectingTarget?.type === 'pallet' && inspectingTarget?.id === p.id;
+                  const count = (p.lines?.length || p.items?.length || 0);
+                  const pName = p.vesselName || `Palet-${p.id}`;
+                  return (
+                    <TouchableOpacity
+                      key={`tab-pallet-${p.id}`}
+                      style={[
+                        styles.boxTabPill,
+                        { borderColor: '#DDD6FE' },
+                        isCur && { backgroundColor: '#7C3AED', borderColor: '#7C3AED' },
+                      ]}
+                      onPress={() => {
+                        setInspectingTarget({ type: 'pallet', id: p.id, name: pName });
+                      }}
+                      activeOpacity={0.7}
+                    >
+                      <CustomIcon name="truck-delivery" size={13} color={isCur ? '#fff' : '#7C3AED'} />
+                      <Text style={[styles.boxTabPillText, isCur && styles.activeBoxTabPillText, !isCur && { color: '#7C3AED' }]}>
+                        {pName} ({count})
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
               </ScrollView>
             )}
 
-            {/* Koli Kalemleri Listesi */}
+            {/* İçerik Kalemleri Listesi */}
             {(() => {
-              const currentBoxLines = inspectingBox?.lines || inspectingBox?.items || [];
-              if (currentBoxLines.length === 0) {
+              const isPallet = inspectingTarget?.type === 'pallet';
+              let currentLines: WMS_PackingLineVM[] = [];
+              let currentPalletObj: WMS_PalletVM | null = null;
+              if (isPallet) {
+                currentPalletObj = boardData?.pallets?.find((p) => p.id === inspectingTarget?.id) || null;
+                currentLines = currentPalletObj?.lines || currentPalletObj?.items || [];
+              } else {
+                const curBox = boardData?.boxes?.find((b) => b.id === inspectingTarget?.id) || inspectingBox || null;
+                currentLines = curBox?.lines || curBox?.items || [];
+              }
+
+              if (currentLines.length === 0) {
                 return (
                   <View style={styles.emptyBoxContainer}>
-                    <CustomIcon name="package-variant" size={40} color={Colors.outline} />
-                    <Text style={styles.emptyBoxText}>Bu koliye henüz ürün eklenmemiş.</Text>
+                    <CustomIcon name={isPallet ? 'truck-delivery-outline' : 'package-variant'} size={40} color={Colors.outline} />
+                    <Text style={styles.emptyBoxText}>
+                      {isPallet ? 'Bu palette henüz dökme ürün bulunmuyor.' : 'Bu koliye henüz ürün eklenmemiş.'}
+                    </Text>
+                    {isPallet && (currentPalletObj?.boxes || []).length > 0 && (
+                      <Text style={{ ...Typography.caption, color: Colors.primary, marginTop: 6 }}>
+                        (Palette {(currentPalletObj?.boxes || []).length} adet koli bağlıdır)
+                      </Text>
+                    )}
                   </View>
                 );
               }
+
               return (
                 <ScrollView style={{ maxHeight: 380, marginVertical: Spacing.sm }} showsVerticalScrollIndicator={false}>
-                  {currentBoxLines.map((line, lIdx) => (
+                  {currentLines.map((line, lIdx) => (
                     <View key={`bline-${line.id || lIdx}`} style={styles.boxItemCard}>
                       <View style={styles.boxItemTopRow}>
                         <Text style={styles.boxItemStockCode}>{line.stockCode || 'KOD'}</Text>
@@ -3314,21 +4096,30 @@ export function PackingBoardScreen() {
                       {/* Aksiyonlar: Taşı & Çıkar */}
                       <View style={styles.boxItemActionsRow}>
                         <TouchableOpacity
-                          style={styles.boxItemMoveBtn}
-                          onPress={() => handleOpenTransferModal(line, inspectingBox!)}
+                          style={[styles.boxItemMoveBtn, { backgroundColor: '#4338CA' }]}
+                          onPress={() =>
+                            handleOpenTransferModal(
+                              line,
+                              inspectingTarget || { type: 'box', id: 1, name: 'Koli-1' }
+                            )
+                          }
                           activeOpacity={0.7}
                         >
                           <CustomIcon name="swap-horizontal" size={14} color="#fff" />
-                          <Text style={styles.boxItemMoveBtnText}>Başka Koliye Taşı</Text>
+                          <Text style={styles.boxItemMoveBtnText}>
+                            {isPallet ? 'Koliye Taşı' : 'Taşı (Palete / Koliye)'}
+                          </Text>
                         </TouchableOpacity>
 
                         <TouchableOpacity
                           style={styles.boxItemRemoveBtn}
-                          onPress={() => handleRemoveItem(line, inspectingBox!)}
+                          onPress={() => handleRemoveItem(line, inspectingTarget || undefined)}
                           activeOpacity={0.7}
                         >
                           <CustomIcon name="trash-can-outline" size={14} color={Colors.error} />
-                          <Text style={styles.boxItemRemoveBtnText}>Koliden Çıkar</Text>
+                          <Text style={styles.boxItemRemoveBtnText}>
+                            {isPallet ? 'Paletten Çıkar' : 'Koliden Çıkar'}
+                          </Text>
                         </TouchableOpacity>
                       </View>
                     </View>
@@ -3338,10 +4129,10 @@ export function PackingBoardScreen() {
             })()}
 
             <View style={{ flexDirection: 'row', gap: 10, marginTop: Spacing.sm }}>
-              {inspectingBox && (
+              {inspectingTarget && (
                 <TouchableOpacity
                   style={[styles.boxModalActionBtn, { backgroundColor: '#059669', flex: 1 }]}
-                  onPress={() => handlePrintSpecificTarget('box', inspectingBox.id, inspectingBox.boxName)}
+                  onPress={() => handlePrintSpecificTarget(inspectingTarget.type, inspectingTarget.id, inspectingTarget.name)}
                   activeOpacity={0.8}
                 >
                   <CustomIcon name="printer" size={16} color="#fff" />
@@ -3359,12 +4150,16 @@ export function PackingBoardScreen() {
         </View>
       </Modal>
 
-      {/* ÜRÜNÜ BAŞKA KOLİYE TAŞIMA (TRANSFER) MODALI */}
+      {/* ÜRÜNÜ BAŞKA KOLİYE / PALETE TAŞIMA (TRANSFER) MODALI */}
       <Modal
         visible={transferModalVisible}
         transparent
         animationType="fade"
-        onRequestClose={() => setTransferModalVisible(false)}
+        onRequestClose={() => {
+          setTransferModalVisible(false);
+          setItemToTransfer(null);
+          setBoxDetailsModalVisible(true);
+        }}
       >
         <View style={styles.modalOverlay}>
           <View style={[styles.modalCard, { maxHeight: '90%' }]}>
@@ -3372,11 +4167,15 @@ export function PackingBoardScreen() {
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
                 <CustomIcon name="swap-horizontal" size={20} color={Colors.primary} />
                 <Text style={styles.modalTitle} numberOfLines={1}>
-                  Ürünü Başka Koliye Taşı
+                  Ürünü Taşı (Koli / Palet)
                 </Text>
               </View>
               <TouchableOpacity
-                onPress={() => setTransferModalVisible(false)}
+                onPress={() => {
+                  setTransferModalVisible(false);
+                  setItemToTransfer(null);
+                  setBoxDetailsModalVisible(true);
+                }}
                 style={styles.modalRowCloseBtn}
                 activeOpacity={0.7}
               >
@@ -3389,9 +4188,13 @@ export function PackingBoardScreen() {
               <Text style={styles.transferStockCode}>{itemToTransfer?.line.stockCode}</Text>
               <Text style={styles.transferStockName} numberOfLines={2}>{itemToTransfer?.line.stockName}</Text>
               <View style={styles.transferOriginBadge}>
-                <CustomIcon name="package-variant-closed" size={14} color={Colors.primary} />
+                <CustomIcon
+                  name={itemToTransfer?.sourceType === 'pallet' ? 'truck-delivery' : 'package-variant-closed'}
+                  size={14}
+                  color={itemToTransfer?.sourceType === 'pallet' ? '#7C3AED' : Colors.primary}
+                />
                 <Text style={styles.transferOriginText}>
-                  Mevcut Koli: <Text style={{ fontWeight: 'bold' }}>{itemToTransfer?.sourceBox.boxName}</Text> ({itemToTransfer?.line.qty} {itemToTransfer?.line.unit || 'PCS'})
+                  Mevcut: <Text style={{ fontWeight: 'bold' }}>{itemToTransfer?.sourceName}</Text> ({itemToTransfer?.line.qty} {itemToTransfer?.line.unit || 'PCS'})
                 </Text>
               </View>
             </View>
@@ -3453,54 +4256,207 @@ export function PackingBoardScreen() {
               </TouchableOpacity>
             </View>
 
-            {/* Hedef Koli Seçimi */}
-            <Text style={styles.inputLabel}>Hedef Koli Seçin:</Text>
-            <ScrollView style={{ maxHeight: 150, marginBottom: Spacing.sm }}>
-              {boardData?.boxes && boardData.boxes.length > 0 ? (
-                boardData.boxes
-                  .filter((b) => b.id !== itemToTransfer?.sourceBox.id)
-                  .map((b) => (
-                    <TouchableOpacity
-                      key={`target-b-${b.id}`}
-                      style={[
-                        styles.transferBoxOption,
-                        transferTargetBoxId === b.id && styles.activeTransferBoxOption,
-                      ]}
-                      onPress={() => setTransferTargetBoxId(b.id)}
-                      activeOpacity={0.7}
-                    >
-                      <CustomIcon name="package-variant-closed" size={16} color={Colors.primary} />
-                      <Text style={styles.transferBoxOptionText}>
-                        {b.boxName} ({(b.lines?.length || b.items?.length || 0)} Kalem)
-                      </Text>
-                      {transferTargetBoxId === b.id && (
-                        <CustomIcon name="check-circle" size={16} color={Colors.primary} />
-                      )}
-                    </TouchableOpacity>
-                  ))
-              ) : null}
+            {/* Hedef Seçimi (Koli veya Palet) */}
+            <Text style={styles.inputLabel}>Hedef Seçin:</Text>
+            <ScrollView style={{ maxHeight: 250, marginBottom: Spacing.sm }} showsVerticalScrollIndicator={true}>
+              {/* EĞER KAYNAK PALET İSE: ÖNCE KOLİLERİ GÖSTER */}
+              {itemToTransfer?.sourceType === 'pallet' && (
+                <>
+                  <Text style={{ ...Typography.caption, color: Colors.primary, fontWeight: 'bold', marginVertical: 4 }}>
+                    HEDEF KOLİLER:
+                  </Text>
+                  {(boardData?.boxes || []).length === 0 ? (
+                    <Text style={{ fontSize: 12, color: Colors.outline, fontStyle: 'italic', marginVertical: 4 }}>
+                      Henüz koli oluşturulmamış. Aşağıdaki butondan yeni koli ekleyebilirsiniz.
+                    </Text>
+                  ) : (
+                    (boardData?.boxes || []).map((b) => {
+                      const isSel =
+                        (transferTarget?.type === 'box' && transferTarget?.id === b.id) ||
+                        (!transferTarget && transferTargetBoxId === b.id);
+                      return (
+                        <TouchableOpacity
+                          key={`target-b-${b.id}`}
+                          style={[
+                            styles.transferBoxOption,
+                            isSel && styles.activeTransferBoxOption,
+                          ]}
+                          onPress={() => {
+                            setTransferTarget({ type: 'box', id: b.id, name: b.boxName });
+                            setTransferTargetBoxId(b.id);
+                          }}
+                          activeOpacity={0.7}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                            <CustomIcon name="package-variant-closed" size={16} color={Colors.primary} />
+                            <Text style={{ fontWeight: '600', color: Colors.onSurface }}>{b.boxName}</Text>
+                          </View>
+                          <Text style={styles.transferBoxOptionText}>
+                            {(b.lines?.length || b.items?.length || 0)} Kalem
+                          </Text>
+                          {isSel && <CustomIcon name="check-circle" size={16} color={Colors.primary} />}
+                        </TouchableOpacity>
+                      );
+                    })
+                  )}
 
-              {/* Hızlı Yeni Koli Aç ve Oraya Taşı */}
-              <TouchableOpacity
-                style={styles.transferCreateNewBoxBtn}
-                onPress={async () => {
-                  try {
-                    const targetReqId = Number(requestId || orderId);
-                    const newBoxName = `Koli-${(boardData?.boxes?.length || 0) + 1}`;
-                    const createRes = await createBox({ requestId: targetReqId, boxName: newBoxName });
-                    const newId = createRes.boxId || createRes.data?.id || createRes.id || ((boardData?.boxes?.length || 0) + 1);
-                    setTransferTargetBoxId(newId);
-                    await fetchPackingData();
-                    showToast({ message: `${newBoxName} oluşturuldu ve hedef seçildi.`, type: 'info' });
-                  } catch (e) {
-                    showToast({ message: 'Yeni koli oluşturulamadı.', type: 'error' });
-                  }
-                }}
-                activeOpacity={0.7}
-              >
-                <CustomIcon name="plus" size={14} color={Colors.primary} />
-                <Text style={styles.transferCreateNewBoxText}>+ Yeni Koli Aç ve Hedef Seç</Text>
-              </TouchableOpacity>
+                  <Text style={{ ...Typography.caption, color: '#7C3AED', fontWeight: 'bold', marginTop: 10, marginBottom: 4 }}>
+                    DİĞER PALETLER:
+                  </Text>
+                  {(boardData?.pallets || [])
+                    .filter((p) => !(itemToTransfer?.sourceType === 'pallet' && itemToTransfer?.sourceId === p.id))
+                    .map((p) => {
+                      const pName = p.vesselName || `Palet-${p.id}`;
+                      const isSel = transferTarget?.type === 'pallet' && transferTarget?.id === p.id;
+                      return (
+                        <TouchableOpacity
+                          key={`target-p-${p.id}`}
+                          style={[
+                            styles.transferBoxOption,
+                            { borderColor: '#DDD6FE' },
+                            isSel && { borderColor: '#7C3AED', backgroundColor: '#F5F3FF' },
+                          ]}
+                          onPress={() => {
+                            setTransferTarget({ type: 'pallet', id: p.id, name: pName });
+                            setTransferTargetBoxId(null);
+                          }}
+                          activeOpacity={0.7}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                            <CustomIcon name="truck-delivery" size={16} color="#7C3AED" />
+                            <Text style={{ fontWeight: '600', color: '#7C3AED' }}>{pName}</Text>
+                          </View>
+                          <Text style={{ fontSize: 11, color: '#7C3AED' }}>
+                            {(p.lines?.length || p.items?.length || 0)} Kalem Dökme
+                          </Text>
+                          {isSel && <CustomIcon name="check-circle" size={16} color="#7C3AED" />}
+                        </TouchableOpacity>
+                      );
+                    })}
+                </>
+              )}
+
+              {/* EĞER KAYNAK KOLİ İSE: ÖNCE PALETLERİ GÖSTER, SONRA DİĞER KOLİLERİ */}
+              {itemToTransfer?.sourceType !== 'pallet' && (
+                <>
+                  <Text style={{ ...Typography.caption, color: '#7C3AED', fontWeight: 'bold', marginVertical: 4 }}>
+                    HEDEF PALETLER (DİREKT PALETE):
+                  </Text>
+                  {(boardData?.pallets || [])
+                    .filter((p) => !(itemToTransfer?.sourceType === 'pallet' && itemToTransfer?.sourceId === p.id))
+                    .map((p) => {
+                      const pName = p.vesselName || `Palet-${p.id}`;
+                      const isSel = transferTarget?.type === 'pallet' && transferTarget?.id === p.id;
+                      return (
+                        <TouchableOpacity
+                          key={`target-p-${p.id}`}
+                          style={[
+                            styles.transferBoxOption,
+                            { borderColor: '#DDD6FE' },
+                            isSel && { borderColor: '#7C3AED', backgroundColor: '#F5F3FF' },
+                          ]}
+                          onPress={() => {
+                            setTransferTarget({ type: 'pallet', id: p.id, name: pName });
+                            setTransferTargetBoxId(null);
+                          }}
+                          activeOpacity={0.7}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                            <CustomIcon name="truck-delivery" size={16} color="#7C3AED" />
+                            <Text style={{ fontWeight: '600', color: '#7C3AED' }}>{pName}</Text>
+                          </View>
+                          <Text style={{ fontSize: 11, color: '#7C3AED' }}>
+                            {(p.lines?.length || p.items?.length || 0)} Kalem Dökme
+                          </Text>
+                          {isSel && <CustomIcon name="check-circle" size={16} color="#7C3AED" />}
+                        </TouchableOpacity>
+                      );
+                    })}
+
+                  <Text style={{ ...Typography.caption, color: Colors.primary, fontWeight: 'bold', marginTop: 10, marginBottom: 4 }}>
+                    DİĞER KOLİLER:
+                  </Text>
+                  {(boardData?.boxes || [])
+                    .filter((b) => !(itemToTransfer?.sourceType === 'box' && itemToTransfer?.sourceId === b.id))
+                    .map((b) => {
+                      const isSel =
+                        (transferTarget?.type === 'box' && transferTarget?.id === b.id) ||
+                        (!transferTarget && transferTargetBoxId === b.id);
+                      return (
+                        <TouchableOpacity
+                          key={`target-b-${b.id}`}
+                          style={[
+                            styles.transferBoxOption,
+                            isSel && styles.activeTransferBoxOption,
+                          ]}
+                          onPress={() => {
+                            setTransferTarget({ type: 'box', id: b.id, name: b.boxName });
+                            setTransferTargetBoxId(b.id);
+                          }}
+                          activeOpacity={0.7}
+                        >
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                            <CustomIcon name="package-variant-closed" size={16} color={Colors.primary} />
+                            <Text style={{ fontWeight: '600', color: Colors.onSurface }}>{b.boxName}</Text>
+                          </View>
+                          <Text style={styles.transferBoxOptionText}>
+                            {(b.lines?.length || b.items?.length || 0)} Kalem
+                          </Text>
+                          {isSel && <CustomIcon name="check-circle" size={16} color={Colors.primary} />}
+                        </TouchableOpacity>
+                      );
+                    })}
+                </>
+              )}
+
+              {/* Hızlı Yeni Hedef Oluştur Butonları */}
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                <TouchableOpacity
+                  style={[styles.transferCreateNewBoxBtn, { flex: 1 }]}
+                  onPress={async () => {
+                    try {
+                      const targetReqId = resolveRealRequestId(requestId, orderId, rfqNo, boardData);
+                      const newBoxName = `Koli-${(boardData?.boxes?.length || 0) + 1}`;
+                      const createRes = await createBox({ requestId: targetReqId, boxName: newBoxName });
+                      const newId =
+                        createRes.boxId || createRes.data?.id || createRes.id || ((boardData?.boxes?.length || 0) + 1);
+                      setTransferTarget({ type: 'box', id: newId, name: newBoxName });
+                      setTransferTargetBoxId(newId);
+                      await fetchPackingData();
+                      showToast({ message: `${newBoxName} oluşturuldu ve hedef seçildi.`, type: 'info' });
+                    } catch (e) {
+                      showToast({ message: 'Yeni koli oluşturulamadı.', type: 'error' });
+                    }
+                  }}
+                  activeOpacity={0.7}
+                >
+                  <CustomIcon name="plus" size={14} color={Colors.primary} />
+                  <Text style={styles.transferCreateNewBoxText}>+ Yeni Koli</Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity
+                  style={[styles.transferCreateNewBoxBtn, { flex: 1, borderColor: '#7C3AED' }]}
+                  onPress={async () => {
+                    try {
+                      const targetReqId = resolveRealRequestId(requestId, orderId, rfqNo, boardData);
+                      const newPalName = `Palet-${(boardData?.pallets?.length || 0) + 1}`;
+                      const createRes = await createPallet({ requestId: targetReqId, vesselName: newPalName });
+                      const newId =
+                        createRes.palletId || createRes.data?.id || createRes.id || ((boardData?.pallets?.length || 0) + 1);
+                      setTransferTarget({ type: 'pallet', id: newId, name: newPalName });
+                      setTransferTargetBoxId(null);
+                      await fetchPackingData();
+                      showToast({ message: `${newPalName} oluşturuldu ve hedef seçildi.`, type: 'info' });
+                    } catch (e) {
+                      showToast({ message: 'Yeni palet oluşturulamadı.', type: 'error' });
+                    }
+                  }}
+                  activeOpacity={0.7}
+                >
+                  <CustomIcon name="plus" size={14} color="#7C3AED" />
+                  <Text style={[styles.transferCreateNewBoxText, { color: '#7C3AED' }]}>+ Yeni Palet</Text>
+                </TouchableOpacity>
+              </View>
             </ScrollView>
 
             {/* Butonlar */}
@@ -3510,6 +4466,7 @@ export function PackingBoardScreen() {
                 onPress={() => {
                   setTransferModalVisible(false);
                   setItemToTransfer(null);
+                  setBoxDetailsModalVisible(true);
                 }}
                 disabled={transferring}
               >
@@ -3587,7 +4544,7 @@ export function PackingBoardScreen() {
                     <View style={[styles.subBadgeChip, { backgroundColor: '#FEF3C7', borderColor: '#FDE68A' }]}>
                       <CustomIcon name="calculator" size={11} color="#B45309" />
                       <Text style={[styles.subBadgeChipText, { color: '#92400E' }]}>
-                        Maliyet: {Number(substitutionLine.purchasePrice || 0).toFixed(2)} {substitutionLine.currency || 'EUR'}
+                        Maliyet: {Number(substitutionLine.purchasePrice || 0).toFixed(2)} {substitutionLine.purchaseCurrency || substitutionLine.currency || 'EUR'}
                       </Text>
                     </View>
                     <View style={[styles.subBadgeChip, { backgroundColor: '#ECFDF5', borderColor: '#A7F3D0' }]}>
@@ -3826,6 +4783,299 @@ export function PackingBoardScreen() {
         </View>
       </Modal>
 
+      {/* KOLİLERİ PALETE YÜKLEME (BARKOD KONSOLİDASYONU) MODALI */}
+      <Modal
+        visible={palletConsolidateModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setPalletConsolidateModalVisible(false)}
+      >
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalCard, { maxHeight: '90%', padding: Spacing.md }]}>
+            {/* Modal Header */}
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: Spacing.sm }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                <View style={{ width: 34, height: 34, borderRadius: 8, backgroundColor: '#EDE9FE', alignItems: 'center', justifyContent: 'center' }}>
+                  <CustomIcon name="dolly" size={20} color="#7C3AED" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={{ fontSize: 16, fontWeight: 'bold', color: Colors.onSurface }}>
+                    Kolileri Palete Yükle
+                  </Text>
+                  <Text style={{ fontSize: 11, color: Colors.outline }}>
+                    Koli barkodlarını okutarak seçili palete yükleyin
+                  </Text>
+                </View>
+              </View>
+              <TouchableOpacity
+                onPress={() => setPalletConsolidateModalVisible(false)}
+                style={{ padding: 4 }}
+              >
+                <CustomIcon name="close" size={22} color={Colors.outline} />
+              </TouchableOpacity>
+            </View>
+
+            {/* Hedef Palet Seçici Bar */}
+            <View style={{ backgroundColor: '#FAF5FF', borderWidth: 1, borderColor: '#DDD6FE', borderRadius: BorderRadius.sm, padding: 10, marginBottom: 10 }}>
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                <Text style={{ fontSize: 11, fontWeight: '700', color: '#7C3AED' }}>
+                  HEDEF PALET SEÇİMİ:
+                </Text>
+                <TouchableOpacity
+                  onPress={() => {
+                    setNewPalletNameInput(`Palet-${(boardData?.pallets?.length || 0) + 1}`);
+                    setNewPalletModalVisible(true);
+                  }}
+                  style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}
+                >
+                  <CustomIcon name="plus" size={13} color="#7C3AED" />
+                  <Text style={{ fontSize: 11, fontWeight: 'bold', color: '#7C3AED' }}>Yeni Palet</Text>
+                </TouchableOpacity>
+              </View>
+
+              {/* Palet Butonları / Chips */}
+              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 6 }}>
+                {(boardData?.pallets || []).map((p) => {
+                  const pName = p.vesselName || `Palet-${p.id}`;
+                  const isSel = selectedTarget?.type === 'pallet' && selectedTarget.id === p.id;
+                  const pBoxCount = (boardData?.boxes || []).filter((b) => b.palletId === p.id).length;
+                  return (
+                    <TouchableOpacity
+                      key={`modal-pal-${p.id}`}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 6,
+                        paddingVertical: 6,
+                        paddingHorizontal: 10,
+                        borderRadius: BorderRadius.xs,
+                        borderWidth: 1.5,
+                        backgroundColor: isSel ? '#7C3AED' : '#fff',
+                        borderColor: isSel ? '#7C3AED' : '#D8B4FE',
+                      }}
+                      onPress={() => {
+                        setSelectedTarget({ type: 'pallet', id: p.id, name: pName });
+                      }}
+                    >
+                      <CustomIcon
+                        name="truck-delivery"
+                        size={14}
+                        color={isSel ? '#fff' : '#7C3AED'}
+                      />
+                      <Text
+                        style={{
+                          fontSize: 12,
+                          fontWeight: 'bold',
+                          color: isSel ? '#fff' : '#6B21A8',
+                        }}
+                      >
+                        {pName} ({pBoxCount} Koli)
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </ScrollView>
+            </View>
+
+            {/* Barkod Okutma Kutusu */}
+            <View style={{ flexDirection: 'row', gap: 6, marginBottom: 12 }}>
+              <TextInput
+                style={[styles.barcodeInput, { borderColor: '#7C3AED', backgroundColor: '#FDFBFF' }]}
+                placeholder="Koli barkodu veya QR okutun (örn: BOX-1)..."
+                placeholderTextColor={Colors.outline}
+                value={palletConsolidateBarcode}
+                onChangeText={setPalletConsolidateBarcode}
+                onSubmitEditing={() => {
+                  if (palletConsolidateBarcode.trim()) {
+                    handleScanBoxForPallet(palletConsolidateBarcode.trim());
+                    setPalletConsolidateBarcode('');
+                  }
+                }}
+                returnKeyType="search"
+                autoFocus={true}
+              />
+              <TouchableOpacity
+                style={[styles.cameraBtn, { backgroundColor: '#EDE9FE' }]}
+                onPress={() => setShowCameraScanner(true)}
+              >
+                <CustomIcon name="camera" size={20} color="#7C3AED" />
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.scanSubmitBtn, { backgroundColor: '#7C3AED' }]}
+                onPress={() => {
+                  if (palletConsolidateBarcode.trim()) {
+                    handleScanBoxForPallet(palletConsolidateBarcode.trim());
+                    setPalletConsolidateBarcode('');
+                  }
+                }}
+              >
+                <CustomIcon name="plus" size={20} color="#fff" />
+              </TouchableOpacity>
+            </View>
+
+            {/* Seri Koli Okutma: Son Eklenen Koli Rozeti */}
+            {lastScannedBox && (Date.now() - lastScannedBox.timestamp < 30000) ? (
+              <View style={[styles.lastScannedBoxBanner, { marginBottom: 10, padding: 10 }]}>
+                <View style={[styles.lastScannedBoxIcon, { width: 30, height: 30 }]}>
+                  <CustomIcon name="check-circle" size={18} color="#059669" />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={[styles.lastScannedBoxTitle, { fontSize: 13 }]}>
+                    ✓ {lastScannedBox.name} Palete Eklendi
+                  </Text>
+                  <Text style={[styles.lastScannedBoxSub, { fontSize: 11 }]}>
+                    {lastScannedBox.palletName} paletine başarıyla yüklendi ({lastScannedBox.itemCount} Kalem).
+                  </Text>
+                </View>
+              </View>
+            ) : null}
+
+            <ScrollView showsVerticalScrollIndicator={false} style={{ flex: 1 }}>
+              {/* Bu Paletteki Koliler */}
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                <Text style={{ fontSize: 12, fontWeight: 'bold', color: Colors.onSurface }}>
+                  {selectedTarget?.name || 'Seçili Palet'} Üzerindeki Koliler ({boxesInSelectedPallet.length})
+                </Text>
+                {selectedPalletStats.totalWeight > 0 && (
+                  <Text style={{ fontSize: 11, color: '#7C3AED', fontWeight: '600' }}>
+                    {selectedPalletStats.totalWeight.toFixed(1)} kg • {selectedPalletStats.totalItems} Kalem
+                  </Text>
+                )}
+              </View>
+
+              {boxesInSelectedPallet.length === 0 ? (
+                <View style={[styles.palletEmptyCard, { paddingVertical: 12, marginBottom: 12 }]}>
+                  <Text style={{ fontSize: 12, color: Colors.outline }}>
+                    Bu palette henüz koli yok. Yukarıdaki alandan koli okutunuz.
+                  </Text>
+                </View>
+              ) : (
+                <View style={{ gap: 6, marginBottom: 14 }}>
+                  {boxesInSelectedPallet.map((b) => (
+                    <View
+                      key={`pal-box-row-${b.id}`}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: 10,
+                        backgroundColor: '#F9FAFB',
+                        borderRadius: BorderRadius.sm,
+                        borderWidth: 1,
+                        borderColor: Colors.outlineVariant,
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                        <CustomIcon name="package-variant-closed" size={18} color="#7C3AED" />
+                        <View style={{ flex: 1 }}>
+                          <Text style={{ fontSize: 13, fontWeight: 'bold', color: Colors.onSurface }}>
+                            {b.boxName}
+                          </Text>
+                          <Text style={{ fontSize: 11, color: Colors.outline }}>
+                            {(b.lines?.length || b.items?.length || 0)} Kalem
+                            {b.grossWeight ? ` • ${b.grossWeight} kg` : ''}
+                          </Text>
+                        </View>
+                      </View>
+                      <TouchableOpacity
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 4,
+                          paddingVertical: 5,
+                          paddingHorizontal: 8,
+                          borderRadius: BorderRadius.xs,
+                          backgroundColor: '#FEE2E2',
+                        }}
+                        onPress={() => {
+                          if (selectedTarget) {
+                            handleUnassignBoxFromPallet(b.id, selectedTarget.id, b.boxName, selectedTarget.name);
+                          }
+                        }}
+                      >
+                        <CustomIcon name="close" size={13} color="#EF4444" />
+                        <Text style={{ fontSize: 11, color: '#EF4444', fontWeight: 'bold' }}>Çıkar</Text>
+                      </TouchableOpacity>
+                    </View>
+                  ))}
+                </View>
+              )}
+
+              {/* Açıkta Bekleyen Koliler (Tek Tuşla Ekleme) */}
+              <Text style={{ fontSize: 12, fontWeight: 'bold', color: '#D97706', marginBottom: 6 }}>
+                AÇIKTA BEKLEYEN KOLİLER ({unassignedBoxes.length})
+              </Text>
+
+              {unassignedBoxes.length === 0 ? (
+                <View style={[styles.palletEmptyCard, { paddingVertical: 12 }]}>
+                  <Text style={{ fontSize: 12, color: Colors.outline }}>
+                    Açıkta bekleyen koli yok. Tüm koliler paletlere yerleştirildi.
+                  </Text>
+                </View>
+              ) : (
+                <View style={{ gap: 6, marginBottom: 10 }}>
+                  {unassignedBoxes.map((b) => (
+                    <View
+                      key={`unassigned-row-${b.id}`}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        padding: 10,
+                        backgroundColor: '#FFFBEB',
+                        borderRadius: BorderRadius.sm,
+                        borderWidth: 1,
+                        borderColor: '#FDE68A',
+                      }}
+                    >
+                      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flex: 1 }}>
+                        <CustomIcon name="package-variant" size={18} color="#D97706" />
+                        <View style={{ flex: 1 }}>
+                          <Text style={{ fontSize: 13, fontWeight: 'bold', color: Colors.onSurface }}>
+                            {b.boxName}
+                          </Text>
+                          <Text style={{ fontSize: 11, color: '#B45309' }}>
+                            {(b.lines?.length || b.items?.length || 0)} Kalem
+                            {b.grossWeight ? ` • ${b.grossWeight} kg` : ''}
+                          </Text>
+                        </View>
+                      </View>
+                      <TouchableOpacity
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 4,
+                          paddingVertical: 5,
+                          paddingHorizontal: 10,
+                          borderRadius: BorderRadius.xs,
+                          backgroundColor: '#7C3AED',
+                        }}
+                        onPress={() => {
+                          if (selectedTarget) {
+                            handleAssignBoxToPallet(b.id, selectedTarget.id, b.boxName, selectedTarget.name);
+                          }
+                        }}
+                      >
+                        <CustomIcon name="plus" size={13} color="#fff" />
+                        <Text style={{ fontSize: 11, color: '#fff', fontWeight: 'bold' }}>Palete Ekle</Text>
+                      </TouchableOpacity>
+                    </View>
+                  ))}
+                </View>
+              )}
+            </ScrollView>
+
+            {/* Kapat Butonu */}
+            <TouchableOpacity
+              style={[styles.modalCloseBtn, { marginTop: 10, backgroundColor: Colors.primary }]}
+              onPress={() => setPalletConsolidateModalVisible(false)}
+            >
+              <Text style={[styles.modalCloseBtnText, { color: '#fff', fontWeight: 'bold' }]}>Tamamlandı / Kapat</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      </Modal>
+
       {/* KAMERA BARKOD OKUYUCU */}
       <CameraScannerModal
         visible={showCameraScanner}
@@ -3848,6 +5098,7 @@ const styles = StyleSheet.create({
     padding: Spacing.md,
     borderBottomWidth: 1,
     borderBottomColor: Colors.outlineVariant,
+    marginBottom: Spacing.sm,
     ...Shadow.sm,
     gap: Spacing.sm,
   },
@@ -3867,6 +5118,132 @@ const styles = StyleSheet.create({
     color: Colors.onSurface,
     fontWeight: 'bold',
     fontSize: 13.5,
+    includeFontPadding: false,
+  },
+  targetSection: {
+    gap: 8,
+    marginVertical: 4,
+  },
+  targetSelectorCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: BorderRadius.md,
+    borderWidth: 1.5,
+  },
+  targetSelectorCardBox: {
+    backgroundColor: '#F0F9FF',
+    borderColor: '#BAE6FD',
+  },
+  targetSelectorCardPallet: {
+    backgroundColor: '#FAF5FF',
+    borderColor: '#DDD6FE',
+  },
+  targetCardLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flex: 1,
+  },
+  targetTypeIconBox: {
+    width: 38,
+    height: 38,
+    borderRadius: BorderRadius.sm,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  targetTextGroup: {
+    flex: 1,
+  },
+  targetTypeBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.5,
+    marginBottom: 2,
+    includeFontPadding: false,
+  },
+  targetNameText: {
+    fontSize: 15,
+    fontWeight: 'bold',
+    color: Colors.onSurface,
+    includeFontPadding: false,
+  },
+  targetChangeBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#fff',
+    paddingVertical: 5,
+    paddingHorizontal: 8,
+    borderRadius: BorderRadius.sm,
+    borderWidth: 1,
+    borderColor: Colors.outlineVariant,
+  },
+  targetChangeBadgeText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: Colors.onSurface,
+    includeFontPadding: false,
+  },
+  targetActionsGrid: {
+    flexDirection: 'row',
+    gap: 6,
+    alignItems: 'center',
+  },
+  targetActionTile: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingVertical: 7,
+    paddingHorizontal: 4,
+    borderRadius: BorderRadius.sm,
+  },
+  targetActionTileText: {
+    color: '#fff',
+    fontWeight: 'bold',
+    fontSize: 11,
+    includeFontPadding: false,
+  },
+  palletConsolidateActionBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: '#FAF5FF',
+    borderWidth: 1.5,
+    borderColor: '#D8B4FE',
+    borderRadius: BorderRadius.md,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    marginTop: 4,
+  },
+  palletConsolidateActionBtnLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    flex: 1,
+  },
+  palletConsolidateIconBox: {
+    width: 36,
+    height: 36,
+    borderRadius: BorderRadius.sm,
+    backgroundColor: '#EDE9FE',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  palletConsolidateActionBtnTitle: {
+    fontSize: 13.5,
+    fontWeight: 'bold',
+    color: '#6B21A8',
+    includeFontPadding: false,
+  },
+  palletConsolidateActionBtnSub: {
+    fontSize: 11,
+    color: '#7E22CE',
+    marginTop: 2,
     includeFontPadding: false,
   },
   targetRow: {
@@ -4056,7 +5433,8 @@ const styles = StyleSheet.create({
     color: Colors.outline,
   },
   listContent: {
-    padding: Spacing.marginMobile,
+    paddingHorizontal: 0,
+    paddingTop: 0,
     paddingBottom: 110,
   },
   itemCard: {
@@ -5481,6 +6859,91 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: 'bold',
     color: Colors.onSurface,
+  },
+  lastScannedBoxBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: '#ECFDF5',
+    borderWidth: 1.5,
+    borderColor: '#34D399',
+    borderRadius: BorderRadius.sm,
+    padding: 12,
+    marginBottom: 12,
+    ...Shadow.sm,
+  },
+  lastScannedBoxIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: BorderRadius.full,
+    backgroundColor: '#D1FAE5',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  lastScannedBoxTitle: {
+    fontSize: 14,
+    fontWeight: 'bold',
+    color: '#065F46',
+  },
+  lastScannedBoxSub: {
+    fontSize: 11.5,
+    color: '#047857',
+    marginTop: 2,
+  },
+  palletInlineScanBox: {
+    backgroundColor: '#FAF5FF',
+    borderWidth: 1.5,
+    borderColor: '#DDD6FE',
+    borderRadius: BorderRadius.sm,
+    padding: 12,
+    marginBottom: 12,
+    ...Shadow.sm,
+  },
+  palletInlineScanHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 8,
+  },
+  palletInlineScanTitle: {
+    fontSize: 13,
+    fontWeight: 'bold',
+    color: '#6B21A8',
+  },
+  palletInlineScanHint: {
+    fontSize: 11,
+    color: '#7C3AED',
+  },
+  palletInlineScanInputRow: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  palletInlineBarcodeInput: {
+    flex: 1,
+    height: 44,
+    backgroundColor: '#fff',
+    borderWidth: 1.5,
+    borderColor: '#C4B5FD',
+    borderRadius: BorderRadius.xs,
+    paddingHorizontal: 12,
+    fontSize: 13.5,
+    color: Colors.onSurface,
+  },
+  palletInlineCameraBtn: {
+    width: 44,
+    height: 44,
+    backgroundColor: '#EDE9FE',
+    borderRadius: BorderRadius.xs,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  palletInlineScanSubmitBtn: {
+    width: 44,
+    height: 44,
+    backgroundColor: '#7C3AED',
+    borderRadius: BorderRadius.xs,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   palletScanBanner: {
     flexDirection: 'row',

@@ -15,6 +15,7 @@ import { CameraView, useCameraPermissions } from 'expo-camera';
 import { CustomIcon } from './CustomIcon';
 import { Colors } from '../theme/colors';
 import { FeedbackService } from '../services/feedback';
+import { cleanScanInput } from '../utils/searchHelper';
 
 interface CameraScannerModalProps {
   visible: boolean;
@@ -66,12 +67,13 @@ export const CameraScannerModal: React.FC<CameraScannerModalProps> = ({
 
   const handleBarcodeScanned = ({ data }: { type: string; data: string }) => {
     if (isScanningRef.current) return;
-    if (!data || data.trim().length === 0) return;
+    const cleanData = cleanScanInput(data);
+    if (!cleanData) return;
 
     isScanningRef.current = true;
     FeedbackService.playLightImpact();
 
-    onScan(data.trim());
+    onScan(cleanData);
     onClose();
   };
 

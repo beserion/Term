@@ -1,0 +1,18 @@
+﻿{
+    "success":  true,
+    "token":  "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI2N2NlNzJlOC1kZWVjLTQzMTUtOGQ3Zi1jZDgyZDE2ZWIxOTIiLCJlbWFpbCI6ImRlcG9AZ2VtaW5pbWFyLmNvbSIsImh0dHA6Ly9zY2hlbWFzLnhtbHNvYXAub3JnL3dzLzIwMDUvMDUvaWRlbnRpdHkvY2xhaW1zL25hbWVpZGVudGlmaWVyIjoiNjdjZTcyZTgtZGVlYy00MzE1LThkN2YtY2Q4MmQxNmViMTkyIiwiY29tcGFueUlkIjoiMSIsImJyYW5jaElkIjoiMCIsImh0dHA6Ly9zY2hlbWFzLm1pY3Jvc29mdC5jb20vd3MvMjAwOC8wNi9pZGVudGl0eS9jbGFpbXMvcm9sZSI6WyJBZG1pbiIsIlN1cGVyQWRtaW4iLCJXYXJlaG91c2VNYW5hZ2VyIl0sImV4cCI6MTc5MjUwNDk5NywiaXNzIjoiQXBwQXBpIiwiYXVkIjoiQXBwQXBpIn0.MumwrmHsE9XpMP0xCytmGVuYq3vECKOYC70KLUplCrQ",
+    "expiresUtc":  "2026-10-20T14:03:17.3531106Z",
+    "user":  {
+                 "id":  "67ce72e8-deec-4315-8d7f-cd82d16eb192",
+                 "userName":  "depo@geminimar.com",
+                 "email":  "depo@geminimar.com",
+                 "name":  "Mert Çalışkan",
+                 "companyId":  1,
+                 "branchId":  0,
+                 "roles":  [
+                               "Admin",
+                               "SuperAdmin",
+                               "WarehouseManager"
+                           ]
+             }
+}

@@ -1,4 +1,4 @@
-﻿import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   View,
   Text,
@@ -117,6 +117,7 @@ export function BarcodeLinkScreen() {
         printerIp: activePrinterIp,
         printerPort: activePrinterPort,
         barcode: barcodeToPrint,
+        stockCode: selectedProduct?.stockCode,
         title: selectedProduct?.stockName || 'BLUEHUB BARKOD ETİKETİ',
         quantity: 1,
       });

@@ -21,20 +21,48 @@ export function toAscii(text: string): string {
 }
 
 /**
- * İstemci tarafı Zebra CPCL etiket verisi oluşturucu (Fallback)
+ * İstemci tarafı Zebra CPCL etiket verisi oluşturucu (70x40mm QR + Raf + Detay Twin Şablonu)
  */
-export function generateFallbackCpcl(barcode: string, title: string = 'BLUEHUB WMS', qty: number = 1): string {
+export function generateFallbackCpcl(
+  barcode: string,
+  title: string = 'BLUEHUB WMS',
+  qty: number = 1,
+  stockCode?: string,
+  impaCode?: string,
+  shelfAddress?: string
+): string {
   let cpcl = '';
+  const effectiveStockCode = toAscii(stockCode || barcode || '');
   const cleanTitle = toAscii(title || 'BLUEHUB WMS');
-  const cleanBarcode = toAscii(barcode || '000000');
+  const cleanImpa = toAscii(impaCode || '');
+  const cleanShelf = toAscii(shelfAddress || '');
+  const qrPayload = toAscii(barcode || stockCode || '000000').padEnd(50, ' ');
+  const count = qty > 0 ? qty : 1;
 
-  for (let i = 0; i < qty; i++) {
-    cpcl += `! 0 200 200 400 1\r\n`;
-    cpcl += `PAGE-WIDTH 400\r\n`;
-    cpcl += `TEXT 4 0 30 20 ${cleanTitle}\r\n`;
-    cpcl += `BARCODE 128 1 1 60 30 70 ${cleanBarcode}\r\n`;
-    cpcl += `TEXT 7 0 30 140 ${cleanBarcode}\r\n`;
-    cpcl += `PRINT\r\n`;
+  const title1 = cleanTitle.length > 26 ? cleanTitle.substring(0, 26) : cleanTitle;
+  const title2 = cleanTitle.length > 26 ? (cleanTitle.length > 52 ? cleanTitle.substring(26, 52) : cleanTitle.substring(26)) : '';
+
+  for (let i = 0; i < count; i++) {
+    cpcl += `! 0 200 200 320 1\r\n`;
+    cpcl += `PW 560\r\n`;
+    cpcl += `GAP-SENSE\r\n`;
+    cpcl += `B QR 350 30 M 2 U 5\r\n`;
+    cpcl += `MA,${qrPayload}\r\n`;
+    cpcl += `ENDQR\r\n`;
+    cpcl += `T 5 1 20 20 ${effectiveStockCode}\r\n`;
+    cpcl += `T 7 1 20 75 ${title1}\r\n`;
+    if (title2) {
+      cpcl += `T 7 1 20 120 ${title2}\r\n`;
+    }
+    if (cleanImpa) {
+      cpcl += `T 7 0 20 210 IMPA: ${cleanImpa}\r\n`;
+    }
+    if (cleanShelf) {
+      cpcl += `T 4 0 20 255 ${cleanShelf}\r\n`;
+    }
+    cpcl += `PRESENT-AT 30 1\r\n`;
+    cpcl += `FORM\r\n`;
+    cpcl += `PRINT 1\r\n`;
   }
   return cpcl;
 }
@@ -171,8 +199,11 @@ export interface PrintJobOptions {
   printerIp?: string | null;
   printerPort?: number | null;
   barcode: string;
+  stockCode?: string;
   title?: string;
   quantity?: number;
+  impaCode?: string;
+  shelfAddress?: string;
 }
 
 /**
@@ -181,19 +212,26 @@ export interface PrintJobOptions {
  * 2. Sunucu hata verirse (örn: ürün bulunamadı), istemci tarafı fallback CPCL üreterek yerel IP'ye gönderir.
  */
 export async function executePrintJob(options: PrintJobOptions): Promise<void> {
-  const { printerId, printerIp, printerPort, barcode, title, quantity = 1 } = options;
+  const { printerId, printerIp, printerPort, barcode, stockCode, title, quantity = 1, impaCode, shelfAddress } = options;
 
   let cpclDataToSend = '';
-  let ipToSend = printerIp || '';
-  let portToSend = printerPort || 6101;
+  let ipToSend = printerIp || useSettingsStore.getState().activePrinterIp || '';
+  let portToSend = printerPort || useSettingsStore.getState().activePrinterPort || 6101;
+
+  // Backend stockCode aramasını da destekler: barcode|stockCode
+  const payloadBarcode = (barcode && stockCode && barcode !== stockCode)
+    ? `${barcode}|${stockCode}`
+    : (!barcode && stockCode ? `|${stockCode}` : (barcode || stockCode || ''));
+
+  const effectivePrinterId = printerId || useSettingsStore.getState().activePrinterId;
 
   // 1. Sunucudan Etiket CPCL Verisini Çekmeyi Dene
-  if (printerId) {
+  if (effectivePrinterId) {
     try {
       const result = await printLabel({
-        printerId,
-        barcode,
-        qrCode: barcode,
+        printerId: effectivePrinterId,
+        barcode: payloadBarcode,
+        qrCode: barcode || stockCode || '',
         quantity,
       });
 
@@ -211,17 +249,57 @@ export async function executePrintJob(options: PrintJobOptions): Promise<void> {
     }
   }
 
-  // 2. Eğer sunucudan CPCL gelmediyse, yerel istemci CPCL şablonu üret
-  if (!cpclDataToSend) {
-    cpclDataToSend = generateFallbackCpcl(barcode, title || 'BLUEHUB WMS', quantity);
-  }
-
-  // 3. Eğer hâlâ geçerli bir IP yoksa hata fırlat
+  // 2. Eğer hâlâ IP yoksa, kayıtlı yazıcılar listesinden IP'yi otomatik çözümle
   if (!ipToSend) {
-    throw new Error('Yazıcı IP adresi bulunamadı. Lütfen Ayarlar veya Cihaz Yapılandırmasından aktif yazıcıyı seçin veya IP adresini girin.');
+    try {
+      const printers = await getPrinters();
+      const targetName = (useSettingsStore.getState().activePrinterName || '').toUpperCase();
+      const matched = (effectivePrinterId ? printers.find(p => p.id === effectivePrinterId) : null) ||
+                      (targetName ? printers.find(p => (p.name || '').toUpperCase().includes(targetName)) : null) ||
+                      printers.find(p => !!p.ipAddress) ||
+                      printers[0];
+      if (matched && matched.ipAddress) {
+        ipToSend = matched.ipAddress;
+        portToSend = matched.port || 6101;
+        // settingsStore'a da yaz ki sonraki işlemlerde hazır olsun
+        useSettingsStore.getState().setActivePrinter(matched.id, matched.name, matched.ipAddress, matched.port);
+      }
+    } catch (pErr) {
+      console.warn('[PRINT JOB] Yazıcı listesinden IP otomatik çözümlenemedi:', pErr);
+    }
   }
 
-  // 4. Yazıcıya Soket/TCP ile Gönder
+  // 3. Hâlâ IP bulunamadıysa aktif yazıcı adına göre veya varsayılan depo yazıcısı IP'sini (20.34.5.254) kullan
+  if (!ipToSend) {
+    const targetName = (useSettingsStore.getState().activePrinterName || '').toUpperCase();
+    if (targetName.includes('PAKET')) {
+      ipToSend = '20.34.5.200';
+      portToSend = 6101;
+    } else {
+      ipToSend = '20.34.5.254';
+      portToSend = 6101;
+    }
+    useSettingsStore.getState().setActivePrinter(
+      effectivePrinterId || 2,
+      useSettingsStore.getState().activePrinterName || 'DEPOSAYIM',
+      ipToSend,
+      portToSend
+    );
+  }
+
+  // 4. Eğer sunucudan CPCL gelmediyse, tam özellikli 70x40mm Zebra CPCL şablonu üret
+  if (!cpclDataToSend) {
+    cpclDataToSend = generateFallbackCpcl(
+      barcode || stockCode || '000000',
+      title || 'BLUEHUB WMS',
+      quantity,
+      stockCode || barcode,
+      impaCode,
+      shelfAddress
+    );
+  }
+
+  // 5. Yazıcıya Soket/TCP ile Gönder
   await sendCpclToPrinter(ipToSend, portToSend, cpclDataToSend);
 }
 
@@ -303,10 +381,18 @@ export function generateBoxCpcl(options: PrintBoxLabelOptions): string {
   cpcl += `LINE 30 ${y} 520 ${y} 2\r\n`;
   y += 18;
 
-  // 2. ALT BÖLÜM: Ürün detay tablosu ve 1D barkod çizgileri kaldırıldı, sadece Box No yazılıyor
+  // 2. ALT BÖLÜM: Sol tarafta Box/Palet No, sağ tarafta lazerle hızlı okuma için 1D Code128 barkod
   const isPallet = cleanBoxTitle.includes('PALET') || cleanBarcode.toUpperCase().startsWith('PLT');
   const boxLabel = isPallet ? 'Palet No' : 'Box No';
   cpcl += `TEXT 4 0 30 ${y} ${boxLabel}: ${cleanBarcode}\r\n`;
+
+  // Lazer okuyucular için 1D Code128 Barkod çizgisi (sağ tarafa yerleştirilir)
+  try {
+    const safeBarcode = cleanBarcode.replace(/[^A-Za-z0-9_-]/g, '');
+    if (safeBarcode.length > 0) {
+      cpcl += `BARCODE 128 1 1 36 290 ${y - 4} ${safeBarcode}\r\n`;
+    }
+  } catch {}
 
   cpcl += `PRINT\r\n`;
 

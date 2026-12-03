@@ -19,10 +19,12 @@ import { Colors, Typography, Spacing, BorderRadius, Shadow } from '../theme';
 import {
   getOrderDetail,
   getSupplierOrderDetail,
+  getOrderSuppliers,
   Order,
   OrderLine,
   saveOrderSupplierReceipt,
 } from '../services/orders';
+import { isWarehouseSupplier } from '../services/packing';
 import { getStockByBarcode, getStocks, getShelfAddressForCode } from '../services/inventory';
 import { useUIStore } from '../store/uiStore';
 import { useBarcode } from '../hooks/useBarcode';
@@ -34,11 +36,12 @@ import { CameraScannerModal } from '../components/CameraScannerModal';
 import { OperatorBadge } from '../components/OperatorBadge';
 import { useOperatorStore } from '../store/operatorStore';
 import { useNotificationStore } from '../store/notificationStore';
+import { cleanScanInput, findOrderLineIndexByScanPriority } from '../utils/searchHelper';
 
 export function OrderDetailScreen() {
   const route = useRoute<any>();
   const navigation = useNavigation<any>();
-  const { orderId, supplierId, supplierName, documentNo, partnerName, rfqNo, vesselName } = route.params || {};
+  const { orderId, supplierId, supplierName, documentNo, partnerName, rfqNo, vesselName, poNumbers } = route.params || {};
 
   const [detail, setDetail] = useState<Order | null>(null);
   const [lines, setLines] = useState<OrderLine[]>([]);
@@ -74,22 +77,39 @@ export function OrderDetailScreen() {
   const fetchDetail = useCallback(async () => {
     try {
       setRefreshing(true);
-      const data = supplierId
-        ? await getSupplierOrderDetail(orderId, supplierId)
-        : await getOrderDetail(orderId);
+      let data = supplierId
+        ? await getSupplierOrderDetail(orderId, supplierId, rfqNo, poNumbers, { excludeWarehouseLines: true })
+        : await getOrderDetail(orderId, { excludeWarehouseLines: true });
+
       setDetail(data);
 
       if (data.lines) {
-        // Telefon hafızasındaki (AsyncStorage) kayıtlı kabul miktarlarını yükle
+        const externalLines = data.lines.filter((l) => !l.isFromWarehouse);
+        // Telefon hafızasındaki (AsyncStorage) kayıtlı kabul miktarlarını ve kalıcı kabul haritasını yükle
         const savedDataStr = await AsyncStorage.getItem(storageKey);
         const savedMap = savedDataStr ? JSON.parse(savedDataStr) : {};
 
-        // Sunucudan gelen zenginleştirilmiş satırları doğrudan eşle (N+1 döngüsü olmadan)
-        const updatedLines = data.lines.map((line) => {
+        let receivedMap: Record<string, number> = {};
+        try {
+          // KULLANICI KURALI: Tedarikçi bazında mal kabulde ASLA sipariş genel haritasına fallback yapılmaz!
+          // Aksi takdirde başka tedarikçinin ürünleri bu tedarikçiyi 'Tamamlandı' kilidine sokar.
+          const recKey = supplierId ? `@order_received_map_${orderId}_${supplierId}` : `@order_received_map_${orderId}`;
+          const recStr = await AsyncStorage.getItem(recKey);
+          if (recStr) receivedMap = JSON.parse(recStr);
+        } catch {}
+
+        // Sunucudan gelen zenginleştirilmiş satırları doğrudan eşle
+        const updatedLines = externalLines.map((line) => {
           const key = String(line.id);
-          const pickedQty = savedMap[key] !== undefined ? savedMap[key] : (line.receivedQty || 0);
+          const serverRec = Number(line.receivedQty || 0);
+          const localRec = Number(receivedMap[key] || 0);
+          // Sunucudan gelen kesin miktar receivedQty'dir; localRec ile şişirilmez!
+          const pickedQty = savedMap[key] !== undefined 
+            ? savedMap[key] 
+            : (localRec > 0 ? localRec : serverRec);
           return {
             ...line,
+            receivedQty: serverRec,
             pickedQty,
             isPicked: pickedQty === line.quantity && line.quantity > 0,
             shelfAddress: (line.shelfAddress && line.shelfAddress !== 'Tanımsız') ? line.shelfAddress : 'Tanımsız',
@@ -97,8 +117,8 @@ export function OrderDetailScreen() {
         });
         setLines(updatedLines);
 
-        // Eğer sunucudaki tüm satırlar zaten teslim alınmışsa tedarikçi bazında hafızaya işaretle
-        const serverAllReceived = data.lines.length > 0 && data.lines.every((l) => (l.receivedQty || 0) >= l.quantity && l.quantity > 0);
+        // Yalnızca sunucuda bu tedarikçinin tüm satırları fiilen teslim alınmışsa hafızaya işaretle
+        const serverAllReceived = externalLines.length > 0 && externalLines.every((l) => (l.receivedQty || 0) >= l.quantity && l.quantity > 0);
         if (serverAllReceived) {
           AsyncStorage.setItem(`@order_receipt_completed_${orderId}_${supplierId || 0}`, 'true').catch(() => {});
         }
@@ -220,22 +240,40 @@ export function OrderDetailScreen() {
 
     if (!lines || lines.length === 0) return;
 
-    // 1. Yerel satırlarda ara (stockCode, stockId veya barkod)
-    let matchedIndex = lines.findIndex(
-      (l) =>
-        (l.stockCode && l.stockCode.toLowerCase() === cleanCode.toLowerCase()) ||
-        String(l.stockId) === cleanCode
-    );
+    // 1. Yerel satırlarda öncelik sırasıyla ara (Barcode -> IMPACode -> StockCode -> Ürün Adı -> ID)
+    let matchedIndex = findOrderLineIndexByScanPriority(lines, cleanCode);
 
-    // 2. Bulunamazsa API barkod sorgusundan ara
+    // 2. Bulunamazsa API barkod sorgusundan ara (öncelik: BarCode -> IMPACode -> StockCode -> Ürün Adı)
     if (matchedIndex === -1) {
       try {
         const stockData = await getStockByBarcode(cleanCode);
-        if (stockData && stockData.stockCode) {
-          const sc = stockData.stockCode.toLowerCase();
-          matchedIndex = lines.findIndex(
-            (l) => l.stockCode && l.stockCode.toLowerCase() === sc
-          );
+        if (stockData) {
+          const bCode = cleanScanInput(stockData.barCode || (stockData as any).barcode).toLowerCase();
+          const impa = cleanScanInput(stockData.impaCode).toLowerCase();
+          const sc = cleanScanInput(stockData.stockCode).toLowerCase();
+          const sn = cleanScanInput(stockData.stockName).toLowerCase();
+
+          if (bCode) {
+            matchedIndex = lines.findIndex((l) => l.barcode && l.barcode.trim().toLowerCase() === bCode);
+          }
+          if (matchedIndex === -1 && impa) {
+            matchedIndex = lines.findIndex((l) => l.impaCode && l.impaCode.trim().toLowerCase() === impa);
+          }
+          if (matchedIndex === -1 && sc) {
+            matchedIndex = lines.findIndex(
+              (l) =>
+                (l.stockCode && l.stockCode.trim().toLowerCase() === sc) ||
+                (l.substituteStockCode && l.substituteStockCode.trim().toLowerCase() === sc)
+            );
+          }
+          if (matchedIndex === -1 && stockData.id) {
+            matchedIndex = lines.findIndex(
+              (l) => l.stockId === stockData.id || l.substituteStockId === stockData.id
+            );
+          }
+          if (matchedIndex === -1 && sn) {
+            matchedIndex = lines.findIndex((l) => l.stockName && l.stockName.trim().toLowerCase() === sn);
+          }
         }
       } catch {
         // Yok say
@@ -272,15 +310,6 @@ export function OrderDetailScreen() {
 
   // Mal Kabulü Kaydetme İşlemi
   const handleSaveReceipt = () => {
-    if (isAlreadyFullyReceived) {
-      Alert.alert(
-        'Mal Kabul Tamamlandı',
-        'Bu tedarikçiye ait tüm ürünlerin mal kabulü daha önce tamamlanmıştır. Tekrar mal kabul fişi oluşturulamaz.',
-        [{ text: 'Tamam', onPress: () => navigation.goBack() }]
-      );
-      return;
-    }
-
     if (!activeWarehouseId) {
       showToast({ message: 'Lütfen ayarlardan aktif terminal deposunu seçin', type: 'error' });
       return;
@@ -349,10 +378,83 @@ export function OrderDetailScreen() {
 
       await saveOrderSupplierReceipt(payload);
 
-      // Başarılı kayıttan sonra yerel hafızayı temizle ve yalnızca ilgili tedarikçi için mal kabul yapıldı olarak işaretle
-      await AsyncStorage.removeItem(storageKey);
-      await AsyncStorage.setItem(`@order_receipt_completed_${orderId}_${supplierId || 0}`, 'true');
-      await AsyncStorage.removeItem(`@order_receipt_completed_${orderId}`).catch(() => {});
+      // 1. Kabul edilen miktarları kalıcı hafızaya kaydet
+      const receivedMap: Record<string, number> = {};
+      lines.forEach((l) => {
+        const qty = Number(l.pickedQty || 0);
+        if (qty > 0) {
+          receivedMap[String(l.id)] = qty;
+        }
+      });
+      await AsyncStorage.setItem(`@order_received_map_${orderId}_${supplierId || 0}`, JSON.stringify(receivedMap)).catch(() => {});
+      try {
+        const existingMapRaw = await AsyncStorage.getItem(`@order_received_map_${orderId}`);
+        const existingMap = existingMapRaw ? JSON.parse(existingMapRaw) : {};
+        const mergedMap = { ...existingMap, ...receivedMap };
+        await AsyncStorage.setItem(`@order_received_map_${orderId}`, JSON.stringify(mergedMap));
+      } catch {}
+
+      // 2. Tedarikçi tamamlandı işareti (SADECE bu tedarikçi!)
+      const isCurrentSupplierComplete = lines.length > 0 && lines.every((l) => (l.pickedQty || 0) >= (l.quantity || 0) && l.quantity > 0);
+      if (isCurrentSupplierComplete) {
+        await AsyncStorage.setItem(`@order_receipt_completed_${orderId}_${supplierId || 0}`, 'true').catch(() => {});
+      } else {
+        await AsyncStorage.removeItem(`@order_receipt_completed_${orderId}_${supplierId || 0}`).catch(() => {});
+      }
+
+      // 3. Siparişin TÜM tedarikçileri tamamlandı mı kontrolü
+      let isOrderFullyCompleted = false;
+      try {
+        const allSups = await getOrderSuppliers(orderId, rfqNo, partnerName);
+        const normCust = (partnerName || '').replace(/\.+$/, '').trim().toLowerCase();
+        const validSups = (allSups || []).filter((s) => {
+          if (isWarehouseSupplier(s.partnerName, undefined, s.warehouseId, s.isWarehouseSupplier, s.partnerId)) return false;
+          const sName = (s.partnerName || '').trim().toLowerCase();
+          if (normCust.length >= 4 && sName && (sName === normCust || sName.includes(normCust) || normCust.includes(sName))) return false;
+          const docNo = String(s.orderNo || '').trim().toUpperCase();
+          if (docNo.startsWith('ORD-') || docNo.startsWith('ORD/') || docNo.startsWith('SO-') || docNo.startsWith('SO/')) return false;
+          return true;
+        });
+        if (validSups.length > 0) {
+          const checkPromises = validSups.map(async (s) => {
+            if (Number(s.partnerId) === Number(supplierId)) {
+              return isCurrentSupplierComplete;
+            }
+            const sDone = await AsyncStorage.getItem(`@order_receipt_completed_${orderId}_${s.partnerId}`);
+            return sDone === 'true' || ((s.totalOrderedQty || 0) > 0 && (s.totalReceivedQty || 0) >= (s.totalOrderedQty || 0));
+          });
+          const results = await Promise.all(checkPromises);
+          isOrderFullyCompleted = results.every(Boolean);
+        } else {
+          isOrderFullyCompleted = isCurrentSupplierComplete;
+        }
+      } catch {
+        isOrderFullyCompleted = false;
+      }
+
+      if (isOrderFullyCompleted) {
+        await AsyncStorage.setItem(`@order_receipt_completed_${orderId}`, 'true').catch(() => {});
+        try {
+          const compListRaw = await AsyncStorage.getItem('@completed_orders_list');
+          const compList: number[] = compListRaw ? JSON.parse(compListRaw) : [];
+          if (!compList.includes(Number(orderId))) {
+            compList.push(Number(orderId));
+            await AsyncStorage.setItem('@completed_orders_list', JSON.stringify(compList));
+          }
+        } catch {}
+      } else {
+        await AsyncStorage.removeItem(`@order_receipt_completed_${orderId}`).catch(() => {});
+        try {
+          const compListRaw = await AsyncStorage.getItem('@completed_orders_list');
+          if (compListRaw) {
+            let compList: number[] = JSON.parse(compListRaw);
+            compList = compList.filter((id) => Number(id) !== Number(orderId));
+            await AsyncStorage.setItem('@completed_orders_list', JSON.stringify(compList));
+          }
+        } catch {}
+      }
+
+      await AsyncStorage.removeItem(storageKey).catch(() => {});
 
       // Paketleme birimine ve sipariş sorumlusuna bildirim gönder
       try {
@@ -374,7 +476,15 @@ export function OrderDetailScreen() {
 
       showToast({ message: 'Mal kabul işlemi başarıyla kaydedildi.', type: 'success' });
       FeedbackService.playSuccess();
-      navigation.goBack();
+
+      // KULLANICI KURALI:
+      // Eğer siparişin TÜM tedarikçileri tamamlandıysa listeden kalkması için ana sipariş listesine dön
+      // Eğer hala teslimatı bekleyen başka tedarikçiler varsa tedarikçi seçim listesine dön (diğer tedarikçileri teslim alabilsin)
+      if (isOrderFullyCompleted) {
+        navigation.navigate('OrdersList', { refresh: Date.now() });
+      } else {
+        navigation.goBack();
+      }
     } catch (err: any) {
       const msg = err.response?.data?.message || err.message || 'Mal kabul kaydedilemedi.';
       showToast({ message: msg, type: 'error' });
@@ -685,11 +795,11 @@ export function OrderDetailScreen() {
         <TouchableOpacity
           style={[
             styles.saveBtn,
-            totalReceived === 0 && !isAlreadyFullyReceived && styles.saveBtnDisabled,
+            totalReceived === 0 && styles.saveBtnDisabled,
             isAlreadyFullyReceived && { backgroundColor: Colors.success },
           ]}
-          onPress={isAlreadyFullyReceived ? () => navigation.goBack() : handleSaveReceipt}
-          disabled={(totalReceived === 0 && !isAlreadyFullyReceived) || submitting}
+          onPress={handleSaveReceipt}
+          disabled={totalReceived === 0 || submitting}
           activeOpacity={0.8}
         >
           {submitting ? (
@@ -698,7 +808,7 @@ export function OrderDetailScreen() {
             <View style={styles.saveBtnContent}>
               <CustomIcon name={isAlreadyFullyReceived ? "check-circle" : "content-save"} size={20} color={Colors.onPrimary} />
               <Text style={styles.saveBtnText}>
-                {isAlreadyFullyReceived ? "Mal Kabul Tamamlandı (Geri Dön)" : "Mal Kabulü Kaydet"}
+                {isAlreadyFullyReceived ? "Mal Kabul Tamamlandı (Güncelle / Kaydet)" : "Mal Kabulü Kaydet"}
               </Text>
             </View>
           )}

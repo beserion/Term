@@ -1,18 +1,23 @@
-﻿import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect } from 'react';
 import { View, Text, TextInput, TouchableOpacity, ScrollView, StyleSheet, Modal, FlatList } from 'react-native';
 import { useNavigation, useRoute } from '@react-navigation/native';
 import { CustomIcon } from '../components/CustomIcon';
 import { TopAppBar } from '../components/TopAppBar';
 import { Colors, Typography, Spacing, BorderRadius, Shadow } from '../theme';
 import { useBarcode } from '../hooks/useBarcode';
-import { getStockByBarcode, getStocks, Stock, createGoodsReceipt } from '../services/inventory';
+import { getStockByBarcode, getStocks, Stock, createGoodsReceipt, getStockOnHandForProduct, clearStocksCache } from '../services/inventory';
 import { useUIStore } from '../store/uiStore';
 import { useSettingsStore } from '../store/settingsStore';
 import { Numpad } from '../components/Numpad';
 import { FeedbackService } from '../services/feedback';
 import { WarehouseSelectModal } from '../components/WarehouseSelectModal';
 import { CameraScannerModal } from '../components/CameraScannerModal';
-import { flexMatch, normalizeText } from '../utils/searchHelper';
+import {
+  flexMatch,
+  normalizeText,
+  findStockByScanPriority,
+  getStockMatchPriorityScore,
+} from '../utils/searchHelper';
 
 export function StockIncreaseScreen() {
   const navigation = useNavigation<any>();
@@ -30,6 +35,25 @@ export function StockIncreaseScreen() {
   const { activeWarehouseId, activeWarehouseName } = useSettingsStore();
   const showToast = useUIStore((s) => s.showToast);
   const showErrorLock = useUIStore((s) => s.showErrorLock);
+  const [warehouseQty, setWarehouseQty] = useState<number | null>(null);
+
+  useEffect(() => {
+    let isMounted = true;
+    if (product?.id && activeWarehouseId) {
+      getStockOnHandForProduct(activeWarehouseId, product.id)
+        .then((res) => {
+          if (isMounted && res && typeof res.qty === 'number') {
+            setWarehouseQty(res.qty);
+          }
+        })
+        .catch(() => {
+          if (isMounted) setWarehouseQty(null);
+        });
+    } else {
+      setWarehouseQty(null);
+    }
+    return () => { isMounted = false; };
+  }, [product?.id, activeWarehouseId]);
 
   const [stocks, setStocks] = useState<Stock[]>([]);
   const [showSearchModal, setShowSearchModal] = useState(false);
@@ -51,16 +75,10 @@ export function StockIncreaseScreen() {
   const handleScan = async (scannedBarcode: string) => {
     if (!scannedBarcode || scannedBarcode.trim() === '') return;
 
-    // 1. Önce lokal stocks listesinden barkod veya kod tam eşleşmesi arayalım (normalize edilmiş olarak)
-    const normalizedScanned = normalizeText(scannedBarcode);
-    const matchedLocal = stocks.find(
-      s => (s.barCode && normalizeText(s.barCode) === normalizedScanned) || 
-           (s.qrCode && normalizeText(s.qrCode) === normalizedScanned) ||
-           (s.stockCode && normalizeText(s.stockCode) === normalizedScanned)
-    );
-
-    if (matchedLocal) {
-      setProduct(matchedLocal);
+    // 1. Katı öncelik sırası: BarCode -> QrCode -> IMPACode -> StockCode -> Ürün Adı
+    const localExact = findStockByScanPriority(stocks, scannedBarcode, { allowPartial: false });
+    if (localExact && localExact.priority <= 2) {
+      setProduct(localExact.item);
       FeedbackService.playLightImpact();
       return;
     }
@@ -68,20 +86,33 @@ export function StockIncreaseScreen() {
     try {
       const data = await getStockByBarcode(scannedBarcode);
       if (data && data.id && data.id !== 0) {
-        setProduct(data);
+        if (localExact && localExact.priority < getStockMatchPriorityScore(data, scannedBarcode)) {
+          setProduct(localExact.item);
+        } else {
+          setProduct(data);
+        }
         FeedbackService.playLightImpact();
-      } else {
-        setProduct(null);
-        setSearchQuery(scannedBarcode);
-        setShowSearchModal(true);
-        showToast({ message: 'Barkod bulunamadı. Eşleştirmek için arayın.', type: 'info' });
-        FeedbackService.playError();
+        return;
       }
-    } catch (err: any) {
+    } catch {
+      // yerel eşleşme yedeğine geç
+    }
+
+    const fallbackMatch =
+      localExact ||
+      findStockByScanPriority(stocks, scannedBarcode, {
+        allowPartial: true,
+        requireUniquePartial: true,
+      });
+
+    if (fallbackMatch) {
+      setProduct(fallbackMatch.item);
+      FeedbackService.playLightImpact();
+    } else {
       setProduct(null);
       setSearchQuery(scannedBarcode);
       setShowSearchModal(true);
-      showToast({ message: 'Barkod bulunamadı. Listeden seçebilirsiniz.', type: 'error' });
+      showToast({ message: 'Barkod bulunamadı. Eşleştirmek için arayın.', type: 'info' });
       FeedbackService.playError();
     }
   };
@@ -156,22 +187,26 @@ export function StockIncreaseScreen() {
       FeedbackService.playSuccess();
       showToast({ message: `${product.stockName} stoğu ${qty} artırıldı`, type: 'success' });
       
-      // Güncel stok miktarını API'den tekrar çek
-      if (product.barCode) {
+      // Güncel stok miktarını yerel state ve listede anında güncelle
+      const newQty = (product.qty || 0) + qty;
+      const newWhQty = warehouseQty !== null ? warehouseQty + qty : newQty;
+      setWarehouseQty(newWhQty);
+      setProduct(prev => prev ? { ...prev, qty: newQty } : null);
+      setStocks(prev => prev.map(s => s.id === product.id ? { ...s, qty: newQty } : s));
+      clearStocksCache();
+
+      // Arka planda sunucudan en güncel kart verisini de tazele
+      (async () => {
         try {
-          const freshProduct = await getStockByBarcode(product.barCode);
-          if (freshProduct && freshProduct.id && freshProduct.id !== 0) {
-            setProduct(freshProduct);
-          } else {
-            setProduct(null);
+          if (product.barCode) {
+            const fresh = await getStockByBarcode(product.barCode);
+            if (fresh && fresh.id) {
+              setProduct(fresh);
+              setStocks(prev => prev.map(s => s.id === fresh.id ? { ...s, qty: fresh.qty } : s));
+            }
           }
-        } catch (fetchErr) {
-          console.error("Güncel stok çekilemedi:", fetchErr);
-          setProduct(null);
-        }
-      } else {
-        setProduct(null);
-      }
+        } catch {}
+      })();
 
       setQuantity('');
       setNote('');
@@ -274,9 +309,21 @@ export function StockIncreaseScreen() {
               <Text style={styles.productName}>{product.stockName}</Text>
             </View>
             <View style={styles.stockInfo}>
-              <Text style={styles.stockLabel}>Kart Miktarı</Text>
-              <Text style={styles.stockValue}>{product.qty || 0} {product.unit || 'Adet'}</Text>
+              <Text style={styles.stockLabel}>
+                {warehouseQty !== null ? `${activeWarehouseName || 'Depo'} Stoğu` : 'Kart Miktarı'}
+              </Text>
+              <Text style={styles.stockValue}>
+                {warehouseQty !== null ? warehouseQty : (product.qty || 0)} {product.unit || 'Adet'}
+              </Text>
             </View>
+            {!!(product.description || product.remarks) && (
+              <View style={[styles.stockInfo, { borderTopWidth: 1, borderTopColor: Colors.outlineVariant, paddingTop: 4, marginTop: 4 }]}>
+                <Text style={styles.stockLabel}>Açıklama</Text>
+                <Text style={[styles.stockValue, { fontSize: 13, fontWeight: '500' }]}>
+                  {product.description || product.remarks}
+                </Text>
+              </View>
+            )}
 
             {/* Miktar */}
             <View style={styles.inputGroup}>
@@ -379,7 +426,7 @@ export function StockIncreaseScreen() {
               <TouchableOpacity
                 onPress={() => {
                   setShowSearchModal(false);
-                  navigation.navigate('StockAddEdit');
+                  navigation.navigate('StockAddEdit', { warehouseId: activeWarehouseId || undefined });
                 }}
                 style={styles.modalAddHeaderBtn}
               >
@@ -446,7 +493,7 @@ export function StockIncreaseScreen() {
                   style={styles.modalAddButton}
                   onPress={() => {
                     setShowSearchModal(false);
-                    navigation.navigate('StockAddEdit');
+                    navigation.navigate('StockAddEdit', { warehouseId: activeWarehouseId || undefined });
                   }}
                 >
                   <CustomIcon name="plus" size={16} color={Colors.onPrimaryContainer || '#21005d'} />

@@ -216,7 +216,7 @@ export function QuickSetupScreen() {
     }
 
     // SettingsStore'a kaydet
-    setActivePrinter(selectedPrinter.id, selectedPrinter.name);
+    setActivePrinter(selectedPrinter.id, selectedPrinter.name, selectedPrinter.ipAddress, selectedPrinter.port);
     if (selectedCycleCount.warehouseId && selectedCycleCount.warehouseName) {
       setActiveWarehouse(selectedCycleCount.warehouseId, selectedCycleCount.warehouseName);
     }
@@ -401,6 +401,7 @@ export function QuickSetupScreen() {
             printerIp: activePrinterIp,
             printerPort: activePrinterPort,
             barcode: scannedBarcode,
+            stockCode: activeProduct.stockCode,
             title: activeProduct.stockName || 'BLUEHUB ETİKET',
             quantity: Math.max(1, Math.round(qtyVal)),
           });
@@ -922,7 +923,7 @@ export function QuickSetupScreen() {
               <TouchableOpacity
                 onPress={() => {
                   setShowSearchModal(false);
-                  navigation.navigate('StockAddEdit');
+                  navigation.navigate('StockAddEdit', { warehouseId: activeWarehouseId || undefined });
                 }}
                 style={styles.modalAddHeaderBtn}
               >
@@ -989,7 +990,7 @@ export function QuickSetupScreen() {
                   style={styles.modalAddButton}
                   onPress={() => {
                     setShowSearchModal(false);
-                    navigation.navigate('StockAddEdit');
+                    navigation.navigate('StockAddEdit', { warehouseId: activeWarehouseId || undefined });
                   }}
                 >
                   <CustomIcon name="plus" size={16} color={Colors.onPrimaryContainer || '#21005d'} />

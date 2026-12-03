@@ -54,6 +54,17 @@ import {
   faBellSlash,
   faFileLines,
   faUserTie,
+  faExpand,
+  faMaximize,
+  faCircleQuestion,
+  faServer,
+  faRotateRight,
+  faShieldHalved,
+  faWifi,
+  faSliders,
+  faEquals,
+  faLayerGroup,
+  faChevronUp,
 } from '@fortawesome/free-solid-svg-icons';
 
 import {
@@ -147,6 +158,20 @@ const IconMap: Record<string, any> = {
   'clipboard-text-outline': faClipboardList,
   'chevron-down': faChevronDown,
   'chevron-right': faChevronRight,
+  'expand': faExpand,
+  'maximize': faMaximize,
+  'help-circle': faCircleQuestion,
+  'help-circle-outline': faCircleQuestion,
+  'server': faServer,
+  'ip-network': faServer,
+  'refresh': faRotateRight,
+  'shield-check': faShieldHalved,
+  'wifi': faWifi,
+  'sliders': faSliders,
+  'tune': faSliders,
+  'equal': faEquals,
+  'layers-outline': faLayerGroup,
+  'chevron-up': faChevronUp,
 };
 
 interface CustomIconProps {

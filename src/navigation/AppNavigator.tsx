@@ -7,6 +7,7 @@ import { useAuthStore } from '../store/authStore';
 import { Colors } from '../theme';
 import { useSettingsStore } from '../store/settingsStore';
 import { terminalNotificationService } from '../services/terminalNotificationService';
+import { getPrinters } from '../services/inventory';
 
 export function AppNavigator() {
   const { isAuthenticated, isLoading, initialize } = useAuthStore();
@@ -19,6 +20,24 @@ export function AppNavigator() {
   useEffect(() => {
     if (isAuthenticated) {
       terminalNotificationService.start();
+      // Aktif yazıcı IP'sini otomatik doğrula ve hafızada eksikse doldur
+      const settings = useSettingsStore.getState();
+      if (!settings.activePrinterIp) {
+        getPrinters()
+          .then((list) => {
+            if (list.length > 0) {
+              const current = (settings.activePrinterId ? list.find((p) => p.id === settings.activePrinterId) : null) || list[0];
+              if (current) {
+                settings.setActivePrinter(current.id, current.name, current.ipAddress || '20.34.5.254', current.port || 6101);
+              }
+            }
+          })
+          .catch(() => {
+            if (!useSettingsStore.getState().activePrinterIp) {
+              settings.setActivePrinter(settings.activePrinterId || 2, settings.activePrinterName || 'DEPOSAYIM', '20.34.5.254', 6101);
+            }
+          });
+      }
     } else {
       terminalNotificationService.stop();
     }

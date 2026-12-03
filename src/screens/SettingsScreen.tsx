@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Modal, Platform, TextInput } from 'react-native';
+import { View, Text, TouchableOpacity, ScrollView, StyleSheet, Modal, Platform, TextInput, Switch } from 'react-native';
 import { CustomIcon } from '../components/CustomIcon';
 import { TopAppBar } from '../components/TopAppBar';
 import { Colors, Typography, Spacing, BorderRadius, Shadow } from '../theme';
@@ -9,11 +9,13 @@ import { Config } from '../config';
 import { useSettingsStore } from '../store/settingsStore';
 import { getWarehouses, Warehouse } from '../services/inventory';
 import { resetApiInstance } from '../services/api';
+import { useNavigation } from '@react-navigation/native';
 
 export function SettingsScreen() {
+  const navigation = useNavigation<any>();
   const { user, logout } = useAuthStore();
   const showToast = useUIStore((s) => s.showToast);
-  
+
   const [warehouses, setWarehouses] = useState<Warehouse[]>([]);
   const [warehousesLoading, setWarehousesLoading] = useState(true);
   const [showLogoutModal, setShowLogoutModal] = useState(false);
@@ -25,6 +27,8 @@ export function SettingsScreen() {
     activePrinterIp,
     activePrinterPort,
     setCustomPrinterIpPort,
+    showLabelPreview,
+    setShowLabelPreview,
   } = useSettingsStore();
 
   // API Sunucu Adresi state'leri
@@ -78,7 +82,7 @@ export function SettingsScreen() {
     try {
       setWarehousesLoading(true);
       const data = await getWarehouses();
-      
+
       // Backend'in veri dönüş yapısına (direkt array mi yoksa obje içinde mi) karşı koruma
       if (Array.isArray(data)) {
         setWarehouses(data);
@@ -134,7 +138,7 @@ export function SettingsScreen() {
             <Text style={{ ...Typography.bodyMd, color: Colors.onSurfaceVariant, marginBottom: Spacing.md }}>
               Bu cihaz (terminal) üzerinden yapılacak tüm işlemler için varsayılan bir depo seçin. Bu ayar cihaz hafızasına kaydedilir.
             </Text>
-            
+
             {warehousesLoading ? (
               <Text style={{ color: Colors.outline }}>Depolar yükleniyor...</Text>
             ) : (
@@ -198,6 +202,27 @@ export function SettingsScreen() {
                 <CustomIcon name="pencil" size={16} color={Colors.primary} />
               </TouchableOpacity>
             </View>
+
+            <View style={[styles.infoRow, { borderBottomWidth: 0, paddingTop: Spacing.md }]}>
+              <View style={{ flex: 1, paddingRight: Spacing.md }}>
+                <Text style={styles.infoLabel}>Etiket Baskı Önizlemesi</Text>
+                <Text style={{ ...Typography.bodySm, color: Colors.outline, marginTop: 2 }}>
+                  Ürün Kontrol ve Yazdırma ekranında termal etiket önizlemesini göster
+                </Text>
+              </View>
+              <Switch
+                value={showLabelPreview}
+                onValueChange={(val) => {
+                  setShowLabelPreview(val);
+                  showToast({
+                    message: val ? 'Etiket önizlemesi etkinleştirildi.' : 'Etiket önizlemesi kapatıldı.',
+                    type: 'info',
+                  });
+                }}
+                trackColor={{ false: Colors.surfaceVariant, true: Colors.primaryFixedDim }}
+                thumbColor={showLabelPreview ? Colors.primary : Colors.outline}
+              />
+            </View>
           </View>
         </View>
 
@@ -228,12 +253,25 @@ export function SettingsScreen() {
 
             <View style={styles.infoRow}>
               <Text style={styles.infoLabel}>Versiyon</Text>
-              <Text style={styles.infoValue}>{Config.APP_VERSION}</Text>
+              <Text style={styles.infoValue}>{Config.APP_VERSION_DISPLAY}</Text>
             </View>
             <View style={styles.infoRow}>
               <Text style={styles.infoLabel}>Uygulama</Text>
               <Text style={styles.infoValue}>{Config.APP_NAME}</Text>
             </View>
+            <TouchableOpacity
+              style={[styles.infoRow, { borderBottomWidth: 0 }]}
+              onPress={() => navigation.navigate('Help')}
+              activeOpacity={0.7}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: Spacing.xs }}>
+                <CustomIcon name="help-circle-outline" size={18} color={Colors.primary} />
+                <Text style={[styles.infoLabel, { color: Colors.primary, fontWeight: '600' }]}>
+                  Yardım & Bağlantı Testi
+                </Text>
+              </View>
+              <CustomIcon name="chevron-right" size={18} color={Colors.primary} />
+            </TouchableOpacity>
           </View>
         </View>
 
@@ -368,7 +406,7 @@ export function SettingsScreen() {
               <CustomIcon name="web" size={20} color={Colors.outline} style={{ marginRight: Spacing.sm }} />
               <TextInput
                 style={{ flex: 1, ...Typography.bodyMd, color: Colors.onSurface, height: '100%' }}
-                placeholder="https://api.blackskyqore.com/api"
+                placeholder="https://geminiapi.bluehub.tr/AppApi/api"
                 placeholderTextColor={Colors.outline}
                 value={newApiUrlInput}
                 onChangeText={setNewApiUrlInput}

@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { View, FlatList, StyleSheet, RefreshControl, Text, TouchableOpacity, ActivityIndicator } from 'react-native';
-import { useNavigation } from '@react-navigation/native';
+import { useNavigation, useFocusEffect } from '@react-navigation/native';
 import { TopAppBar } from '../components/TopAppBar';
 import { SearchBar } from '../components/SearchBar';
 import { EmptyState } from '../components/Toast';
@@ -10,14 +10,21 @@ import { useDebounce } from '../hooks/useDebounce';
 import { getOrders, Order } from '../services/orders';
 import { useUIStore } from '../store/uiStore';
 
-export function OrdersListScreen() {
+export function OrdersListScreen({ route }: any) {
   const navigation = useNavigation<any>();
   const [orders, setOrders] = useState<Order[]>([]);
-  const [search, setSearch] = useState('');
+  const [search, setSearch] = useState<string>(route?.params?.search || '');
   const [refreshing, setRefreshing] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [activeTab, setActiveTab] = useState<'pending' | 'completed' | 'all'>('pending');
   const debouncedSearch = useDebounce(search);
   const showToast = useUIStore((s) => s.showToast);
+
+  useEffect(() => {
+    if (route?.params?.search !== undefined) {
+      setSearch(route.params.search || '');
+    }
+  }, [route?.params?.search]);
 
   const fetchOrders = useCallback(async () => {
     try {
@@ -32,38 +39,89 @@ export function OrdersListScreen() {
     }
   }, [debouncedSearch]);
 
+  useFocusEffect(
+    useCallback(() => {
+      fetchOrders();
+    }, [fetchOrders])
+  );
+
   useEffect(() => {
-    fetchOrders();
-  }, [fetchOrders]);
+    if (route?.params?.refresh) {
+      fetchOrders();
+    }
+  }, [route?.params?.refresh, fetchOrders]);
 
   const onRefresh = () => {
     setRefreshing(true);
     fetchOrders();
   };
 
+  const isOrderCompleted = (order: Order) => {
+    if (order.isReceiptCompleted) return true;
+    const st = (order.status || '').toLowerCase().trim();
+    if (st.includes('kısmi') || st.includes('kısmen')) {
+      return false;
+    }
+
+    if (
+      st.includes('tamamlandı') ||
+      st.includes('tamam') ||
+      st === 'completed' ||
+      st.includes('sevk edildi') ||
+      st === 'paketlemeye hazır'
+    ) {
+      return true;
+    }
+    if ((order.totalOrderedQty || 0) > 0 && (order.totalReceivedQty || 0) >= (order.totalOrderedQty || 0)) {
+      return true;
+    }
+    return false;
+  };
+
+  const pendingOrders = orders.filter((o) => !isOrderCompleted(o));
+  const completedOrders = orders.filter((o) => isOrderCompleted(o));
+  const displayOrders =
+    activeTab === 'pending'
+      ? pendingOrders
+      : activeTab === 'completed'
+      ? completedOrders
+      : orders;
+
   const renderOrderCard = ({ item }: { item: Order }) => {
     const formattedDate = item.orderDate ? new Date(item.orderDate).toLocaleDateString('tr-TR') : null;
-    const isCompleted = !!item.isReceiptCompleted;
-    const hasPartial = !isCompleted && (item.totalReceivedQty || 0) > 0;
+    const isCompleted = isOrderCompleted(item);
+    const hasPartial = !isCompleted && ((item.totalReceivedQty || 0) > 0 || (item.status || '').toLowerCase().includes('kısmi') || (item.status || '').toLowerCase().includes('kısmen'));
+    const headerTitle = item.documentNo || item.rfqNo || `Sipariş #${item.id}`;
 
     return (
       <TouchableOpacity
-        style={styles.card}
+        style={[
+          styles.card,
+          isCompleted && { borderColor: '#A7F3D0', backgroundColor: '#F0FDF4' },
+          hasPartial && { borderColor: '#FDE68A', backgroundColor: '#FFFBEB' },
+        ]}
         activeOpacity={0.7}
-        onPress={() =>
+        onPress={() => {
           navigation.navigate('OrderSuppliers', {
             orderId: item.id,
             documentNo: item.documentNo,
+            partnerId: item.partnerId,
             partnerName: item.partnerName,
             rfqNo: item.rfqNo,
             vesselName: item.vesselName,
-          })
-        }
+            poNumbers: item.poNumbers,
+          });
+        }}
       >
+        {/* 1. Satır: Başlık (ORD / RFQ No) | Durum Rozeti */}
         <View style={styles.cardHeader}>
           <View style={styles.docInfo}>
-            <CustomIcon name="package-variant-closed" size={24} color={Colors.primary} />
-            <Text style={styles.docNo}>{item.documentNo}</Text>
+            <CustomIcon
+              name={isCompleted ? 'check-circle' : 'package-variant-closed'}
+              size={18}
+              color={isCompleted ? '#059669' : Colors.primary}
+            />
+            <Text style={styles.docNo}>{headerTitle}</Text>
           </View>
           <View
             style={[
@@ -72,7 +130,7 @@ export function OrdersListScreen() {
                 ? { backgroundColor: '#ECFDF5' }
                 : hasPartial
                 ? { backgroundColor: '#FFFBEB' }
-                : undefined,
+                : { backgroundColor: '#EFF6FF' },
             ]}
           >
             <Text
@@ -82,77 +140,91 @@ export function OrdersListScreen() {
                   ? { color: '#047857' }
                   : hasPartial
                   ? { color: '#D97706' }
-                  : undefined,
+                  : { color: '#1D4ED8' },
               ]}
             >
               {isCompleted
                 ? 'Mal Kabul Tamam'
                 : hasPartial
-                ? 'Kısmi Kabul'
-                : item.status || 'Bekliyor'}
+                ? 'Kısmen Kabul'
+                : 'Mal Kabul Bekliyor'}
             </Text>
           </View>
         </View>
 
         <View style={styles.cardBody}>
-          <Text style={styles.partnerName} numberOfLines={1}>
-            <CustomIcon name="account" size={16} color={Colors.outline} /> {item.partnerName || 'Cari Belirtilmemiş'}
-          </Text>
-
+          {/* 2. Satır: Müşteri / Cari Bilgisi */}
           <View style={styles.detailRow}>
-            <CustomIcon name="ship" size={14} color={item.vesselName ? Colors.primary : Colors.outline} />
-            <Text style={styles.subDetail}>
-              <Text style={styles.subDetailLabel}>Gemi: </Text>
-              <Text style={item.vesselName ? styles.vesselText : styles.dimText}>
-                {item.vesselName || 'Belirtilmemiş'}
-              </Text>
+            <View style={styles.rowIconCol}>
+              <CustomIcon name="account" size={14} color={Colors.outline} />
+            </View>
+            <Text style={styles.partnerName} numberOfLines={1}>
+              {item.partnerName || 'Cari Belirtilmemiş'}
             </Text>
           </View>
 
-          <View style={styles.detailRow}>
-            <CustomIcon name="clipboard-list-outline" size={14} color={item.rfqNo ? Colors.primary : Colors.outline} />
-            <Text style={styles.subDetail}>
-              <Text style={styles.subDetailLabel}>RFQ / Teklif No: </Text>
-              <Text style={item.rfqNo ? styles.rfqText : styles.dimText}>
-                {item.rfqNo || 'Belirtilmemiş'}
+          {/* 3. Satır: Sola Gemi Adı, Sağa Talep/RFQ No */}
+          <View style={styles.vesselOrdRow}>
+            <View style={styles.vesselLeftWrapper}>
+              <View style={styles.rowIconCol}>
+                <CustomIcon name="ship" size={14} color={item.vesselName ? '#0D9488' : Colors.outline} />
+              </View>
+              <Text style={item.vesselName ? styles.vesselText : styles.dimText} numberOfLines={1}>
+                {item.vesselName || 'Gemi Belirtilmemiş'}
               </Text>
-            </Text>
+            </View>
+
+            {item.rfqNo && item.documentNo !== item.rfqNo ? (
+              <View style={styles.ordRightBadge}>
+                <CustomIcon name="clipboard-text-outline" size={12} color="#64748B" />
+                <Text style={styles.ordRightText} numberOfLines={1}>
+                  {item.rfqNo}
+                </Text>
+              </View>
+            ) : null}
           </View>
 
           {/* Alt Tedarikçi Firmalar (Varsa) */}
           {item.supplierNames && item.supplierNames.length > 0 ? (
             <View style={styles.detailRow}>
-              <CustomIcon name="storefront-outline" size={14} color={Colors.primary} />
-              <Text style={styles.subDetail} numberOfLines={1}>
-                <Text style={styles.subDetailLabel}>Tedarikçiler ({item.supplierNames.length}): </Text>
-                <Text style={styles.supplierText}>{item.supplierNames.join(', ')}</Text>
+              <View style={styles.rowIconCol}>
+                <CustomIcon name="storefront-outline" size={14} color="#7C3AED" />
+              </View>
+              <Text style={[styles.supplierText, { color: '#6D28D9', fontWeight: '500' }]} numberOfLines={1}>
+                {item.supplierNames.length} Tedarikçi: {item.supplierNames.join(', ')}
               </Text>
             </View>
           ) : null}
 
-          {formattedDate ? (
-            <View style={styles.dateRow}>
-              <CustomIcon name="calendar-month" size={14} color={Colors.outline} />
-              <Text style={styles.dateText}>{formattedDate}</Text>
-            </View>
-          ) : null}
-
-          <View style={styles.cardFooter}>
+          {/* 5. Satır: Kalem ve adet bilgisi SOLDA, Tarih ve Yönlendirme SAĞDA */}
+          <View style={styles.statsAndDateRow}>
             <View style={styles.statItem}>
-              <CustomIcon
-                name={isCompleted ? 'check-circle' : 'clipboard-check-outline'}
-                size={16}
-                color={isCompleted ? '#047857' : Colors.secondary}
-              />
+              <View style={styles.rowIconCol}>
+                <CustomIcon
+                  name={isCompleted ? 'check-circle' : 'clipboard-check-outline'}
+                  size={14}
+                  color={isCompleted ? '#047857' : Colors.secondary}
+                />
+              </View>
               <Text style={[styles.statText, isCompleted && { color: '#047857' }]}>
                 {item.productCount || 0} Kalem
                 {item.totalOrderedQty ? ` (${item.totalReceivedQty || 0}/${item.totalOrderedQty} adet)` : ''}
               </Text>
             </View>
 
-            <View style={styles.actionLink}>
-              <Text style={styles.actionText}>Tedarikçileri Gör</Text>
-              <CustomIcon name="chevron-right" size={20} color={Colors.primary} />
+            <View style={styles.rightInfo}>
+              {formattedDate ? (
+                <View style={styles.dateRight}>
+                  <CustomIcon name="calendar-month" size={13} color={Colors.outline} />
+                  <Text style={styles.dateText}>{formattedDate}</Text>
+                </View>
+              ) : null}
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 2 }}>
+                <Text style={{ fontSize: 10, fontWeight: '700', color: Colors.primary }}>
+                  Tedarikçileri Seç
+                </Text>
+                <CustomIcon name="chevron-right" size={13} color={Colors.primary} />
+              </View>
             </View>
           </View>
         </View>
@@ -177,6 +249,54 @@ export function OrdersListScreen() {
         />
       </View>
 
+      {/* Sekmeler (Tabs): Bekleyenler | Tamamlananlar | Tümü */}
+      <View style={styles.tabContainer}>
+        <TouchableOpacity
+          style={[styles.tabButton, activeTab === 'pending' && styles.tabButtonActive]}
+          onPress={() => setActiveTab('pending')}
+          activeOpacity={0.7}
+        >
+          <CustomIcon
+            name="clock-outline"
+            size={14}
+            color={activeTab === 'pending' ? Colors.primary : Colors.outline}
+          />
+          <Text style={[styles.tabText, activeTab === 'pending' && styles.tabTextActive]}>
+            Bekleyen ({pendingOrders.length})
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.tabButton, activeTab === 'completed' && styles.tabButtonActiveCompleted]}
+          onPress={() => setActiveTab('completed')}
+          activeOpacity={0.7}
+        >
+          <CustomIcon
+            name="check-circle-outline"
+            size={14}
+            color={activeTab === 'completed' ? '#047857' : Colors.outline}
+          />
+          <Text style={[styles.tabText, activeTab === 'completed' && styles.tabTextActiveCompleted]}>
+            Tamamlanan ({completedOrders.length})
+          </Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.tabButton, activeTab === 'all' && styles.tabButtonActive]}
+          onPress={() => setActiveTab('all')}
+          activeOpacity={0.7}
+        >
+          <CustomIcon
+            name="view-list-outline"
+            size={14}
+            color={activeTab === 'all' ? Colors.primary : Colors.outline}
+          />
+          <Text style={[styles.tabText, activeTab === 'all' && styles.tabTextActive]}>
+            Tümü ({orders.length})
+          </Text>
+        </TouchableOpacity>
+      </View>
+
       {/* Yükleniyor Göstergesi */}
       {loading && !refreshing ? (
         <View style={styles.centerContainer}>
@@ -185,7 +305,7 @@ export function OrdersListScreen() {
         </View>
       ) : (
         <FlatList
-          data={orders}
+          data={displayOrders}
           renderItem={renderOrderCard}
           keyExtractor={(item) => String(item.id)}
           contentContainerStyle={styles.listContent}
@@ -201,9 +321,27 @@ export function OrdersListScreen() {
           }
           ListEmptyComponent={
             <EmptyState
-              icon="package-variant-closed"
-              title="Mal Kabul Siparişi Yok"
-              subtitle={search ? 'Arama kriterinize uygun sipariş bulunamadı' : 'Mal kabulü bekleyen aktif sipariş bulunmuyor'}
+              icon={activeTab === 'completed' ? 'check-all' : 'package-variant-closed'}
+              title={
+                activeTab === 'pending'
+                  ? search
+                    ? 'Aramaya Uygun Bekleyen Sipariş Yok'
+                    : 'Tüm Siparişlerin Mal Kabulü Tamamlandı 🎉'
+                  : activeTab === 'completed'
+                  ? search
+                    ? 'Aramaya Uygun Tamamlanan Sipariş Yok'
+                    : 'Henüz Tamamlanan Mal Kabul Siparişi Yok'
+                  : 'Sipariş Bulunamadı'
+              }
+              subtitle={
+                activeTab === 'pending'
+                  ? search
+                    ? 'Farklı bir arama yapabilir veya tamamlananları inceleyebilirsiniz.'
+                    : 'Depoya bekleyen aktif bir mal kabul siparişi bulunmuyor.'
+                  : activeTab === 'completed'
+                  ? 'Kabul edilen siparişler bu listede arşiv olarak gösterilir.'
+                  : 'Sistemde kayıtlı sipariş bulunmuyor.'
+              }
             />
           }
         />
@@ -222,6 +360,50 @@ const styles = StyleSheet.create({
     paddingVertical: Spacing.stackGap,
     backgroundColor: Colors.background,
   },
+  tabContainer: {
+    flexDirection: 'row',
+    backgroundColor: '#FFFFFF',
+    marginHorizontal: Spacing.marginMobile,
+    marginBottom: Spacing.xs,
+    padding: 3,
+    borderRadius: BorderRadius.md,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    gap: 4,
+  },
+  tabButton: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 7,
+    paddingHorizontal: 2,
+    borderRadius: BorderRadius.sm,
+    gap: 4,
+  },
+  tabButtonActive: {
+    backgroundColor: '#EFF6FF',
+    borderColor: '#BFDBFE',
+    borderWidth: 1,
+  },
+  tabButtonActiveCompleted: {
+    backgroundColor: '#ECFDF5',
+    borderColor: '#A7F3D0',
+    borderWidth: 1,
+  },
+  tabText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: Colors.outline,
+  },
+  tabTextActive: {
+    color: Colors.primary,
+    fontWeight: '700',
+  },
+  tabTextActiveCompleted: {
+    color: '#047857',
+    fontWeight: '700',
+  },
   centerContainer: {
     flex: 1,
     justifyContent: 'center',
@@ -239,12 +421,12 @@ const styles = StyleSheet.create({
     paddingTop: Spacing.xs,
   },
   separator: {
-    height: Spacing.gutter,
+    height: 8,
   },
   card: {
     backgroundColor: Colors.surface,
-    borderRadius: BorderRadius.lg,
-    padding: Spacing.md,
+    borderRadius: 10,
+    padding: 9,
     ...Shadow.sm,
     borderWidth: 1,
     borderColor: Colors.outlineVariant,
@@ -253,103 +435,127 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    paddingBottom: Spacing.xs,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.outlineVariant,
-    marginBottom: Spacing.xs,
+    paddingBottom: 5,
+    borderBottomWidth: 0.5,
+    borderBottomColor: '#E2E8F0',
+    marginBottom: 4,
   },
   docInfo: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.xs,
+    gap: 5,
+    flex: 1,
+    marginRight: 6,
   },
   docNo: {
-    ...Typography.titleMedium,
+    fontSize: 12.5,
     color: Colors.onSurface,
     fontWeight: 'bold',
   },
   badgeContainer: {
-    backgroundColor: Colors.primaryContainer,
-    paddingHorizontal: Spacing.sm,
-    paddingVertical: 4,
-    borderRadius: BorderRadius.full,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+    backgroundColor: '#EFF6FF',
   },
   badgeText: {
-    ...Typography.labelSmall,
-    color: Colors.onPrimaryContainer,
-    fontWeight: '600',
+    fontSize: 9.5,
+    fontWeight: '700',
+    color: '#1D4ED8',
   },
   cardBody: {
-    gap: 6,
-  },
-  partnerName: {
-    ...Typography.bodyMd,
-    color: Colors.onSurface,
-    fontWeight: '500',
+    gap: 3,
   },
   detailRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
   },
-  subDetail: {
-    ...Typography.bodySm,
-    color: Colors.outline,
-  },
-  subDetailLabel: {
-    fontWeight: '600',
-    color: Colors.onSurfaceVariant,
-  },
-  vesselText: {
-    fontWeight: 'bold',
-    color: Colors.primary,
-  },
-  rfqText: {
-    fontWeight: 'bold',
-    color: Colors.onSurface,
-  },
-  dimText: {
-    color: Colors.outline,
-    fontStyle: 'italic',
-  },
-  supplierText: {
-    color: Colors.onSurfaceVariant,
-    fontSize: 12,
-  },
-  dateRow: {
-    flexDirection: 'row',
+  rowIconCol: {
+    width: 16,
     alignItems: 'center',
-    gap: 6,
+    marginRight: 5,
   },
-  dateText: {
-    ...Typography.bodySm,
-    color: Colors.outline,
+  partnerName: {
+    fontSize: 11.5,
+    color: Colors.onSurface,
+    fontWeight: '600',
+    flex: 1,
   },
-  cardFooter: {
+  vesselOrdRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginTop: Spacing.xs,
-    paddingTop: Spacing.xs,
+    gap: 6,
+  },
+  vesselLeftWrapper: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+    marginRight: 6,
+  },
+  vesselText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: '#0D9488',
+    flexShrink: 1,
+  },
+  dimText: {
+    fontSize: 11,
+    color: Colors.outline,
+    fontStyle: 'italic',
+    flexShrink: 1,
+  },
+  ordRightBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    backgroundColor: '#F1F5F9',
+    paddingHorizontal: 5,
+    paddingVertical: 1.5,
+    borderRadius: 4,
+    borderWidth: 0.5,
+    borderColor: '#E2E8F0',
+  },
+  ordRightText: {
+    fontSize: 10,
+    color: '#475569',
+    fontWeight: '600',
+  },
+  supplierText: {
+    fontSize: 10.5,
+    color: Colors.onSurfaceVariant,
+    flex: 1,
+  },
+  statsAndDateRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: 2,
+    paddingTop: 3,
+    borderTopWidth: 0.5,
+    borderTopColor: '#F1F5F9',
   },
   statItem: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
   },
   statText: {
-    ...Typography.bodySm,
+    fontSize: 10.5,
     color: Colors.secondary,
     fontWeight: '600',
   },
-  actionLink: {
+  rightInfo: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 2,
+    gap: 5,
   },
-  actionText: {
-    ...Typography.labelMedium,
-    color: Colors.primary,
-    fontWeight: 'bold',
+  dateRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+  },
+  dateText: {
+    fontSize: 10.5,
+    color: Colors.outline,
   },
 });

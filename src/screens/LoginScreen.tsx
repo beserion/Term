@@ -192,7 +192,7 @@ export function LoginScreen() {
 
             <View style={styles.footerNoteContainer}>
               <CustomIcon name="shield-check" size={14} color="#38bdf8" />
-              <Text style={styles.footerNoteText}>BlueHub WMS v2.5 Secure Session</Text>
+              <Text style={styles.footerNoteText}>BlueHub WMS {Config.APP_VERSION_DISPLAY}</Text>
             </View>
           </View>
         </ScrollView>
@@ -219,7 +219,7 @@ export function LoginScreen() {
                 <CustomIcon name="link-variant" size={20} color={Colors.outline} style={{ marginRight: Spacing.sm }} />
                 <TextInput
                   style={styles.modalInput}
-                  placeholder="https://api.blackskyqore.com/api"
+                  placeholder="https://geminiapi.bluehub.tr/AppApi/api"
                   placeholderTextColor={Colors.outline}
                   value={apiUrlInput}
                   onChangeText={setApiUrlInput}

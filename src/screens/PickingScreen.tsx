@@ -29,7 +29,11 @@ import { FeedbackService } from '../services/feedback';
 import { CameraScannerModal } from '../components/CameraScannerModal';
 import { Numpad } from '../components/Numpad';
 import { ScalePressable } from '../components/ScalePressable';
-import { flexMatch } from '../utils/searchHelper';
+import {
+  flexMatch,
+  findStockByScanPriority,
+  getStockMatchPriorityScore,
+} from '../utils/searchHelper';
 
 export function PickingScreen() {
   const navigation = useNavigation<any>();
@@ -83,9 +87,9 @@ export function PickingScreen() {
   const handleScanProduct = async (code: string) => {
     if (!code || !code.trim()) return;
     const clean = code.trim();
-    const matched = stocksList.find((s) => s.barCode === clean || s.stockCode === clean);
-    if (matched) {
-      setProduct(matched);
+    const localExact = findStockByScanPriority(stocksList, clean, { allowPartial: false });
+    if (localExact && localExact.priority <= 2) {
+      setProduct(localExact.item);
       FeedbackService.playSuccess();
       return;
     }
@@ -93,13 +97,29 @@ export function PickingScreen() {
     try {
       const fetched = await getStockByBarcode(clean);
       if (fetched && fetched.id) {
-        setProduct(fetched);
+        const chosen =
+          localExact && localExact.priority < getStockMatchPriorityScore(fetched, clean)
+            ? localExact.item
+            : fetched;
+        setProduct(chosen);
         FeedbackService.playSuccess();
-      } else {
-        setSearchQuery(clean);
-        setShowSearchModal(true);
+        return;
       }
     } catch {
+      // fallback
+    }
+
+    const fallback =
+      localExact ||
+      findStockByScanPriority(stocksList, clean, {
+        allowPartial: true,
+        requireUniquePartial: true,
+      });
+
+    if (fallback) {
+      setProduct(fallback.item);
+      FeedbackService.playSuccess();
+    } else {
       setSearchQuery(clean);
       setShowSearchModal(true);
     }

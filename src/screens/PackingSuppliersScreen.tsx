@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { View, FlatList, StyleSheet, RefreshControl, Text, TouchableOpacity, ActivityIndicator } from 'react-native';
 import { useRoute, useNavigation, useFocusEffect } from '@react-navigation/native';
 import { CustomIcon } from '../components/CustomIcon';
@@ -13,13 +13,14 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 export function PackingSuppliersScreen() {
   const route = useRoute<any>();
   const navigation = useNavigation<any>();
-  const { requestId, orderId, documentNo, partnerName, rfqNo, vesselName, productCount } = route.params || {};
+  const { requestId, orderId, documentNo, partnerName, rfqNo, vesselName, productCount, poNumbers } = route.params || {};
 
   const [suppliers, setSuppliers] = useState<PackingSupplier[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const showToast = useUIStore((s) => s.showToast);
   const activeWarehouseName = useSettingsStore((s) => s.activeWarehouseName);
+  const hasAutoRedirectedRef = useRef(false);
 
   const fetchSuppliers = useCallback(async () => {
     try {
@@ -29,7 +30,12 @@ export function PackingSuppliersScreen() {
       const targetId = orderId || requestId;
       const checkedData = await Promise.all(
         data.map(async (s) => {
-          const isInternal = isWarehouseSupplier(s.partnerName, activeWarehouseName);
+          const isInternal = isWarehouseSupplier(
+            s.warehouseName || s.partnerName,
+            activeWarehouseName,
+            s.warehouseId,
+            s.isWarehouseSupplier
+          );
           let receiptFlag = isInternal || s.isReceiptCompleted;
           if (!receiptFlag && targetId && s.partnerId) {
             try {
@@ -49,12 +55,45 @@ export function PackingSuppliersScreen() {
           }
           return {
             ...s,
+            isWarehouseSupplier: isInternal,
+            partnerName: isInternal ? (s.warehouseName || s.partnerName) : s.partnerName,
             isReceiptCompleted: isInternal ? true : receiptFlag,
           };
         })
       );
 
       setSuppliers(checkedData);
+
+      // Eğer siparişteki tüm kalemler yalnızca şirketin kendi deposundansa tedarikçi seçimini atla, doğrudan Koli & Paletlemeye aç
+      if (
+        !hasAutoRedirectedRef.current &&
+        (checkedData.length === 0 ||
+          checkedData.every((s) =>
+            isWarehouseSupplier(
+              s.warehouseName || s.partnerName,
+              activeWarehouseName,
+              s.warehouseId,
+              s.isWarehouseSupplier
+            )
+          ))
+      ) {
+        hasAutoRedirectedRef.current = true;
+        navigation.replace('PackingBoard', {
+          requestId: requestId ?? 0,
+          orderId: orderId || requestId,
+          documentNo,
+          partnerName,
+          rfqNo,
+          vesselName,
+          supplierId: checkedData[0]?.partnerId,
+          supplierName: checkedData[0]?.warehouseName || checkedData[0]?.partnerName || activeWarehouseName || 'Merkez Depo',
+          isWarehouseOrder: true,
+          isReceiptCompleted: true,
+          isPackingCompleted: checkedData.length > 0 && checkedData.every((s) => s.isCompleted),
+          poNumbers,
+        });
+        return;
+      }
 
       // Eğer siparişteki tüm tedarikçiler paketlendiyse bu siparişin paketlemesi komple bitmiştir
       if (checkedData.length > 0 && checkedData.every((s) => s.isCompleted)) {
@@ -72,7 +111,7 @@ export function PackingSuppliersScreen() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [requestId, orderId, rfqNo]);
+  }, [requestId, orderId, rfqNo, activeWarehouseName, documentNo, partnerName, vesselName, poNumbers, navigation, showToast]);
 
   useFocusEffect(
     useCallback(() => {
@@ -87,7 +126,12 @@ export function PackingSuppliersScreen() {
 
   const renderSupplierCard = ({ item }: { item: PackingSupplier }) => {
     const isDone = !!item.isCompleted;
-    const isInternal = isWarehouseSupplier(item.partnerName, activeWarehouseName);
+    const isInternal = isWarehouseSupplier(
+      item.warehouseName || item.partnerName,
+      activeWarehouseName,
+      item.warehouseId,
+      item.isWarehouseSupplier
+    );
     const isReceiptDone = isInternal || item.isReceiptCompleted !== false;
 
     return (
@@ -98,18 +142,20 @@ export function PackingSuppliersScreen() {
           !isDone && !isReceiptDone && styles.cardWarning,
         ]}
         onPress={() => {
-          // Tedarikçi paketleme ekranına (PackingBoard) git
+          // Tedarikçi veya depo paketleme ekranına (PackingBoard) git
           navigation.navigate('PackingBoard', {
-            requestId: item.requestId || requestId,
+            requestId: item.requestId ?? requestId,
             orderId: item.orderId || orderId,
             documentNo,
             partnerName,
             rfqNo,
             vesselName,
             supplierId: item.partnerId,
-            supplierName: item.partnerName,
+            supplierName: isInternal ? (item.warehouseName || item.partnerName) : item.partnerName,
+            isWarehouseOrder: isInternal,
             isReceiptCompleted: isInternal ? true : (item.isReceiptCompleted !== undefined ? item.isReceiptCompleted : true),
             isPackingCompleted: !!isDone,
+            poNumbers,
           });
         }}
         activeOpacity={0.7}
@@ -289,16 +335,16 @@ export function PackingSuppliersScreen() {
 
         {vesselName ? (
           <View style={styles.summaryRow}>
-            <CustomIcon name="ship" size={15} color={Colors.primary} />
+            <CustomIcon name="ship" size={18} color="#0D9488" />
             <Text style={styles.summaryVessel}>
-              Gemi: <Text style={{ fontWeight: 'bold', color: Colors.onSurface }}>{vesselName}</Text>
+              {vesselName}
             </Text>
           </View>
         ) : null}
 
         {partnerName ? (
           <View style={styles.summaryRow}>
-            <CustomIcon name="account" size={15} color={Colors.outline} />
+            <CustomIcon name="account" size={16} color={Colors.outline} />
             <Text style={styles.summaryPartner} numberOfLines={1}>
               {partnerName}
             </Text>
@@ -307,9 +353,9 @@ export function PackingSuppliersScreen() {
 
         {rfqNo && rfqNo !== documentNo ? (
           <View style={styles.summaryRow}>
-            <CustomIcon name="file-document-outline" size={15} color={Colors.outline} />
+            <CustomIcon name="file-document-outline" size={18} color={Colors.primary} />
             <Text style={styles.summaryRfq}>
-              Teklif / RFQ: <Text style={{ fontWeight: '600', color: Colors.onSurface }}>{rfqNo}</Text>
+              {rfqNo}
             </Text>
           </View>
         ) : null}
@@ -355,12 +401,15 @@ export function PackingSuppliersScreen() {
                 style={styles.directPackBtn}
                 onPress={() =>
                   navigation.navigate('PackingBoard', {
-                    requestId,
-                    orderId,
+                    requestId: requestId ?? 0,
+                    orderId: orderId || requestId,
                     documentNo,
                     partnerName,
                     rfqNo,
                     vesselName,
+                    isWarehouseOrder: true,
+                    isReceiptCompleted: true,
+                    supplierName: activeWarehouseName || 'Merkez Depo',
                   })
                 }
               >
@@ -408,8 +457,8 @@ const styles = StyleSheet.create({
   },
   summaryVessel: {
     ...Typography.bodyMd,
-    color: Colors.primary,
-    fontWeight: '600',
+    color: '#0F766E',
+    fontWeight: '700',
   },
   summaryPartner: {
     ...Typography.bodyMd,
@@ -418,8 +467,9 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   summaryRfq: {
-    ...Typography.bodySm,
-    color: Colors.outline,
+    ...Typography.bodyMd,
+    color: '#0369A1',
+    fontWeight: '700',
   },
   instructionText: {
     ...Typography.bodySm,
